@@ -921,6 +921,11 @@ do_server(int argc, char *argv[])
 	if (vmax == 0) {
 		vmax = BR_TLS12;
 	}
+	if (vmin > BR_TLS12 || vmax > BR_TLS12) {
+		fprintf(stderr, "ERROR: the server does not support TLS 1.3\n");
+		usage_server();
+		goto server_exit_error;
+	}
 	if (vmax < vmin) {
 		fprintf(stderr, "ERROR: impossible minimum/maximum protocol"
 			" version combination\n");
@@ -931,8 +936,9 @@ do_server(int argc, char *argv[])
 		num_suites = 0;
 
 		for (u = 0; cipher_suites[u].name; u ++) {
-			if ((cipher_suites[u].req & REQ_TLS12) == 0
-				|| vmax >= BR_TLS12)
+			if ((cipher_suites[u].req & REQ_TLS13) == 0
+				&& ((cipher_suites[u].req & REQ_TLS12) == 0
+				|| vmax >= BR_TLS12))
 			{
 				num_suites ++;
 			}
@@ -940,8 +946,9 @@ do_server(int argc, char *argv[])
 		suites = xmalloc(num_suites * sizeof *suites);
 		num_suites = 0;
 		for (u = 0; cipher_suites[u].name; u ++) {
-			if ((cipher_suites[u].req & REQ_TLS12) == 0
-				|| vmax >= BR_TLS12)
+			if ((cipher_suites[u].req & REQ_TLS13) == 0
+				&& ((cipher_suites[u].req & REQ_TLS12) == 0
+				|| vmax >= BR_TLS12))
 			{
 				suites[num_suites ++] = cipher_suites[u];
 			}
@@ -1030,6 +1037,12 @@ do_server(int argc, char *argv[])
 
 		req = suites[u].req;
 		suite_ids[u] = suites[u].suite;
+		if ((req & REQ_TLS13) != 0) {
+			fprintf(stderr,
+				"ERROR: cipher suite %s requires TLS 1.3\n",
+				suites[u].name);
+			goto server_exit_error;
+		}
 		if ((req & REQ_TLS12) != 0 && vmax < BR_TLS12) {
 			fprintf(stderr,
 				"ERROR: cipher suite %s requires TLS 1.2\n",

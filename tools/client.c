@@ -146,6 +146,7 @@ typedef struct {
 	size_t chain_len;
 	private_key *sk;
 	int issuer_key_type;
+	br_ssl_client_context *cc;
 } ccert_context;
 
 static void
@@ -254,10 +255,11 @@ cc_choose(const br_ssl_client_certificate_class **pctx,
 	br_ssl_client_certificate *choices)
 {
 	ccert_context *zc;
-	int scurve;
+	int scurve, tls13;
 
 	zc = (ccert_context *)pctx;
 	scurve = br_ssl_client_get_server_curve(cc);
+	tls13 = br_ssl_engine_get_version(&cc->eng) >= BR_TLS13;
 	if (zc->verbose) {
 		unsigned hashes;
 
@@ -272,11 +274,16 @@ cc_choose(const br_ssl_client_certificate_class **pctx,
 			print_hashes(auth_types >> 8, hashes >> 8);
 			fprintf(stderr, "\n");
 		}
-		if ((auth_types & 0x010000) != 0) {
+		if (tls13 && (auth_types & 0xFF0000) != 0) {
+			fprintf(stderr, "supported: RSA/PSS signatures:");
+			print_hashes(auth_types >> 16, hashes >> 16);
+			fprintf(stderr, "\n");
+		}
+		if (!tls13 && (auth_types & 0x010000) != 0) {
 			fprintf(stderr, "supported:"
 				" fixed ECDH (cert signed with RSA)\n");
 		}
-		if ((auth_types & 0x020000) != 0) {
+		if (!tls13 && (auth_types & 0x020000) != 0) {
 			fprintf(stderr, "supported:"
 				" fixed ECDH (cert signed with ECDSA)\n");
 		}
@@ -285,6 +292,19 @@ cc_choose(const br_ssl_client_certificate_class **pctx,
 				ec_curve_name(scurve), scurve);
 		} else {
 			fprintf(stderr, "server key is not EC\n");
+		}
+	}
+	if (tls13) {
+		/*
+		 * We put the usable algorithms where they are with older
+		 * versions. The hash function for ECDSA depends on the
+		 * curve: SHA-256 for P-256, and so on.
+		 */
+		if (zc->sk->key_type == BR_KEYTYPE_EC) {
+			auth_types &= (uint32_t)0x100
+				<< (zc->sk->key.ec.curve - 19);
+		} else {
+			auth_types = (auth_types >> 16) & 0xFF;
 		}
 	}
 	switch (zc->sk->key_type) {
@@ -394,8 +414,15 @@ cc_do_sign(const br_ssl_client_certificate_class **pctx,
 			}
 			return 0;
 		}
-		x = br_rsa_pkcs1_sign_get_default()(
-			hash_oid, hv, hv_len, &zc->sk->key.rsa, data);
+		if (br_ssl_engine_get_version(&zc->cc->eng) >= BR_TLS13) {
+			hc = get_hash_impl(hash_id);
+			x = br_rsa_pss_sign_get_default()(
+				&zc->cc->eng.rng.vtable, hc, hc, hv, hv_len,
+				&zc->sk->key.rsa, data);
+		} else {
+			x = br_rsa_pkcs1_sign_get_default()(hash_oid,
+				hv, hv_len, &zc->sk->key.rsa, data);
+		}
 		if (!x) {
 			if (zc->verbose) {
 				fprintf(stderr, "ERROR: RSA-sign failure\n");
@@ -448,6 +475,20 @@ static const br_ssl_client_certificate_class ccert_vtable = {
 	cc_do_keyx,
 	cc_do_sign
 };
+
+/*
+ * Test whether a cipher suite can be used with at least one of the protocol
+ * versions between vmin and vmax.
+ */
+static int
+suite_in_range(const cipher_suite *cs, unsigned vmin, unsigned vmax)
+{
+	if ((cs->req & REQ_TLS13) != 0) {
+		return vmax >= BR_TLS13;
+	}
+	return vmin <= BR_TLS12
+		&& ((cs->req & REQ_TLS12) == 0 || vmax >= BR_TLS12);
+}
 
 static void
 free_alpn(void *alpn)
@@ -858,8 +899,7 @@ do_client(int argc, char *argv[])
 		num_suites = 0;
 
 		for (u = 0; cipher_suites[u].name; u ++) {
-			if ((cipher_suites[u].req & REQ_TLS12) == 0
-				|| vmax >= BR_TLS12)
+			if (suite_in_range(&cipher_suites[u], vmin, vmax))
 			{
 				num_suites ++;
 			}
@@ -867,8 +907,7 @@ do_client(int argc, char *argv[])
 		suites = xmalloc(num_suites * sizeof *suites);
 		num_suites = 0;
 		for (u = 0; cipher_suites[u].name; u ++) {
-			if ((cipher_suites[u].req & REQ_TLS12) == 0
-				|| vmax >= BR_TLS12)
+			if (suite_in_range(&cipher_suites[u], vmin, vmax))
 			{
 				suites[num_suites ++] = cipher_suites[u];
 			}
@@ -924,6 +963,18 @@ do_client(int argc, char *argv[])
 
 		req = suites[u].req;
 		suite_ids[u] = suites[u].suite;
+		if ((req & REQ_TLS13) != 0) {
+			if (vmax < BR_TLS13) {
+				fprintf(stderr,
+					"ERROR: cipher suite %s requires"
+					" TLS 1.3\n", suites[u].name);
+				goto client_exit_error;
+			}
+			br_ssl_engine_set_default_ec(&cc.eng);
+			br_ssl_engine_set_default_ecdsa(&cc.eng);
+			br_ssl_engine_set_default_rsavrfy(&cc.eng);
+			br_ssl_client_set_default_rsapss(&cc);
+		}
 		if ((req & REQ_TLS12) != 0 && vmax < BR_TLS12) {
 			fprintf(stderr,
 				"ERROR: cipher suite %s requires TLS 1.2\n",
@@ -1043,6 +1094,7 @@ do_client(int argc, char *argv[])
 		zc.chain = chain;
 		zc.chain_len = chain_len;
 		zc.sk = sk;
+		zc.cc = &cc;
 		if (nostaticecdh || sk->key_type != BR_KEYTYPE_EC) {
 			zc.issuer_key_type = 0;
 		} else {
@@ -1055,7 +1107,13 @@ do_client(int argc, char *argv[])
 	}
 
 	br_ssl_engine_set_buffer(&cc.eng, iobuf, iobuf_len, bidi);
-	br_ssl_client_reset(&cc, sni, 0);
+	if (vmin >= BR_TLS13) {
+		br_ssl_client_reset_tls13(&cc, sni);
+	} else if (vmax >= BR_TLS13) {
+		br_ssl_client_reset_any_version(&cc, sni);
+	} else {
+		br_ssl_client_reset(&cc, sni, 0);
+	}
 
 	/*
 	 * On Unix systems, we need to avoid SIGPIPE.

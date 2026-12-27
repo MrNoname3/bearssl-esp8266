@@ -22,19 +22,10 @@
 
 \ ----------------------------------------------------------------------
 \ Handshake processing code, for the client.
-\ The common T0 code (ssl_hs_common.t0) shall be read first.
+\ The common T0 code (ssl_hs_common.t0, then ssl_hs_client_common.t0)
+\ shall be read first.
 
 preamble {
-
-/*
- * This macro evaluates to a pointer to the client context, under that
- * specific name. It must be noted that since the engine context is the
- * first field of the br_ssl_client_context structure ('eng'), then
- * pointers values of both types are interchangeable, modulo an
- * appropriate cast. This also means that "addresses" computed as offsets
- * within the structure work for both kinds of context.
- */
-#define CTX  ((br_ssl_client_context *)ENG)
 
 /*
  * Generate the pre-master secret for RSA key exchange, and encrypt it
@@ -85,7 +76,8 @@ make_pms_rsa(br_ssl_client_context *ctx, int prf_id)
 	 * Make PMS.
 	 */
 	pms = ctx->eng.pad + nlen - 48;
-	br_enc16be(pms, ctx->eng.version_max);
+	br_enc16be(pms, ctx->eng.version_max < BR_TLS12
+		? ctx->eng.version_max : BR_TLS12);
 	br_hmac_drbg_generate(&ctx->eng.rng, pms + 2, 46);
 	br_ssl_engine_compute_master(&ctx->eng, prf_id, pms, 48);
 
@@ -159,7 +151,7 @@ verify_SKE_sig(br_ssl_client_context *ctx,
 	br_multihash_update(&mhc,
 		ctx->eng.ecdhe_point, ctx->eng.ecdhe_point_len);
 	if (hash) {
-		hv_len = br_multihash_out(&mhc, hash, hv);
+		hv_len = br_multihash_out(&mhc, hash & 7, hv);
 		if (hv_len == 0) {
 			return BR_ERR_INVALID_ALGORITHM;
 		}
@@ -171,7 +163,16 @@ verify_SKE_sig(br_ssl_client_context *ctx,
 		}
 		hv_len = 36;
 	}
-	if (use_rsa) {
+	if (hash > 8) {
+		const br_hash_class *h;
+
+		h = br_multihash_getimpl(&ctx->eng.mhash, hash & 7);
+		if (!ctx->irsapss(ctx->eng.pad, sig_len,
+			h, h, hv, hv_len, &pk->key.rsa))
+		{
+			return BR_ERR_BAD_SIGNATURE;
+		}
+	} else if (use_rsa) {
 		unsigned char tmp[64];
 		const unsigned char *hash_oid;
 
@@ -346,23 +347,10 @@ make_client_sign(br_ssl_client_context *ctx)
 
 \ =======================================================================
 
-: addr-ctx:
-	next-word { field }
-	"addr-" field + 0 1 define-word
-	0 8191 "offsetof(br_ssl_client_context, " field + ")" + make-CX
-	postpone literal postpone ; ;
-
-addr-ctx: min_clienthello_len
-addr-ctx: hashes
-addr-ctx: auth_type
-addr-ctx: hash_id
-
 cc: set-mfln-status ( val -- ) {
 	int val = T0_POP();
 	ENG->max_frag_len_negotiated = val;
 }
-
-
 
 \ Length of the Secure Renegotiation extension. This is 5 for the
 \ first handshake, 17 for a renegotiation (if the server supports the
@@ -370,14 +358,6 @@ cc: set-mfln-status ( val -- ) {
 \ extension.
 : ext-reneg-length ( -- n )
 	addr-reneg get8 dup if 1 - 17 * else drop 5 then ;
-
-\ Length of SNI extension.
-: ext-sni-length ( -- len )
-	addr-server_name strlen dup if 9 + then ;
-
-\ Length of Maximum Fragment Length extension.
-: ext-frag-length ( -- len )
-	addr-log_max_frag_len get8 14 = if 0 else 5 then ;
 
 \ Length of Signatures extension.
 : ext-signatures-length ( -- len )
@@ -415,21 +395,6 @@ cc: set-mfln-status ( val -- ) {
 \ Length of Supported Point Formats extension.
 : ext-point-format-length ( -- len )
 	supported-curves if 6 else 0 then ;
-
-\ Length of ALPN extension.
-cc: ext-ALPN-length ( -- len ) {
-	size_t u, len;
-
-	if (ENG->protocol_names_num == 0) {
-		T0_PUSH(0);
-		T0_RET();
-	}
-	len = 6;
-	for (u = 0; u < ENG->protocol_names_num; u ++) {
-		len += 1 + strlen(ENG->protocol_names[u]);
-	}
-	T0_PUSH(len);
-}
 
 \ Write handshake message: ClientHello
 : write-ClientHello ( -- )
@@ -618,24 +583,6 @@ cc: ext-ALPN-length ( -- len ) {
 		then
 	then ;
 
-\ Read the ALPN extension from the server. It must contain a single name,
-\ and that name must match one of our names.
-: read-ALPN-from-server ( lim -- lim )
-	\ Extension contents length.
-	read16 open-elt
-	\ Length of list of names.
-	read16 open-elt
-	\ There should be a single name.
-	read8 addr-pad swap dup { len } read-blob
-	close-elt
-	close-elt
-	len test-protocol-name dup 0< if
-		3 flag? if ERR_UNEXPECTED fail then
-		drop
-	else
-		1+ addr-selected_protocol set16
-	then ;
-
 \ Save a value in a 16-bit field, or check it in case of session resumption.
 : check-resume ( val addr resume -- )
 	if get16 = ifnot ERR_RESUME_MISMATCH fail then else set16 then ;
@@ -657,53 +604,20 @@ cc: DEBUG-BLOB ( addr len -- ) {
 	printf("\n");
 }
 
-\ Parse incoming ServerHello. Returned value is true (-1) on session
-\ resumption.
-: read-ServerHello ( -- bool )
-	\ Get header, and check message type.
-	read-handshake-header 2 = ifnot ERR_UNEXPECTED fail then
-
-	\ Get protocol version.
-	read16 { version }
-	version addr-version_min get16 < version addr-version_max get16 > or if
-		ERR_UNSUPPORTED_VERSION fail
-	then
-
-	\ Enforce chosen version for subsequent records in both directions.
-	version addr-version_in get16 <> if ERR_BAD_VERSION fail then
-	version addr-version_out set16
-
-	\ Server random.
-	addr-server_random 32 read-blob
-
-	\ The "session resumption" flag.
-	0 { resume }
-
-	\ Session ID.
-	read8 { idlen }
-	idlen 32 > if ERR_OVERSIZED_ID fail then
-	addr-pad idlen read-blob
-	idlen addr-session_id_len get8 = idlen 0 > and if
-		addr-session_id addr-pad idlen memcmp if
-			\ Server session ID is non-empty and matches what
-			\ we sent, so this is a session resumption.
-			-1 >resume
-		then
-	then
-	addr-session_id addr-pad idlen memcpy
-	idlen addr-session_id_len set8
-
-	\ Record version.
-	version addr-version resume check-resume
+\ Parse the end of a ServerHello, after the cipher suite. The protocol
+\ version was already selected. 'resume' is true (-1) on session resumption;
+\ it is also the returned value.
+: read-ServerHello-end ( lim suite resume -- resume )
+	{ resume }
 
 	\ Cipher suite. We check that it is part of the list of cipher
 	\ suites that we advertised.
-	read16
 	dup scan-suite 0< if ERR_BAD_CIPHER_SUITE fail then
+	dup suite-supported? ifnot ERR_BAD_CIPHER_SUITE fail then
 	\ Also check that the cipher suite is compatible with the
 	\ announced version: suites that don't use HMAC/SHA-1 are
 	\ for TLS-1.2 only, not older versions.
-	dup use-tls12? version 0x0303 < and if ERR_BAD_CIPHER_SUITE fail then
+	dup use-tls12? addr-version_out get16 0x0303 < and if ERR_BAD_CIPHER_SUITE fail then
 	addr-cipher_suite resume check-resume
 
 	\ Compression method. Should be 0 (no compression).
@@ -824,8 +738,48 @@ cc: DEBUG-BLOB ( addr len -- ) {
 		1 addr-reneg set8
 	then
 	close-elt
-	resume
-	;
+	resume ;
+
+\ Parse incoming ServerHello. Returned value is true (-1) on session
+\ resumption.
+: read-ServerHello ( -- bool )
+	\ Get header, and check message type.
+	read-handshake-header 2 = ifnot ERR_UNEXPECTED fail then
+
+	\ Get protocol version.
+	read16 { version }
+	version addr-version_min get16 < version addr-version_max get16 > or if
+		ERR_UNSUPPORTED_VERSION fail
+	then
+
+	\ Enforce chosen version for subsequent records in both directions.
+	version addr-version_in get16 <> if ERR_BAD_VERSION fail then
+	version addr-version_out set16
+
+	\ Server random.
+	addr-server_random 32 read-blob
+
+	\ The "session resumption" flag.
+	0 { resume }
+
+	\ Session ID.
+	read8 { idlen }
+	idlen 32 > if ERR_OVERSIZED_ID fail then
+	addr-pad idlen read-blob
+	idlen addr-session_id_len get8 = idlen 0 > and if
+		addr-session_id addr-pad idlen memcmp if
+			\ Server session ID is non-empty and matches what
+			\ we sent, so this is a session resumption.
+			-1 >resume
+		then
+	then
+	addr-session_id addr-pad idlen memcpy
+	idlen addr-session_id_len set8
+
+	\ Record version.
+	version addr-version resume check-resume
+
+	read16 resume read-ServerHello-end ;
 
 cc: set-server-curve ( -- ) {
 	const br_x509_class *xc;
@@ -849,7 +803,8 @@ cc: set-server-curve ( -- ) {
 	set-server-curve ;
 
 \ Verify signature on ECDHE point sent by the server.
-\   'hash' is the hash function to use (1 to 6, or 0 for RSA with MD5+SHA-1)
+\   'hash' is the hash function to use (1 to 6, or 0 for RSA with MD5+SHA-1;
+\   8 is added for RSA/PSS)
 \   'use-rsa' is 0 for ECDSA, -1 for for RSA
 \   'sig-len' is the signature length (in bytes)
 \ The signature itself is in the pad.
@@ -889,10 +844,24 @@ cc: verify-SKE-sig ( hash use-rsa sig-len -- err ) {
 	tls1.2+ if
 		\ Read hash function; accept only the SHA-* identifiers
 		\ (from SHA-1 to SHA-512, no MD5 here).
+		\ An RSA/PSS signature has identifier 8 here, and the hash
+		\ function (from SHA-256 to SHA-512) is in the next byte;
+		\ we then set 'hash' to the hash function plus 8.
 		read8
-		dup dup 2 < swap 6 > or if ERR_INVALID_ALGORITHM fail then
-		>hash
-		read8
+		dup 8 = supports-rsapss? and if
+			drop read8
+			dup dup 4 < swap 6 > or if
+				ERR_INVALID_ALGORITHM fail
+			then
+			8 + >hash
+			1
+		else
+			dup dup 2 < swap 6 > or if
+				ERR_INVALID_ALGORITHM fail
+			then
+			>hash
+			read8
+		then
 		\ Get expected signature algorithm and compare with what
 		\ the server just sent. Expected value is 1 for RSA, 3
 		\ for ECDSA. Note that 'use-rsa' evaluates to -1 for RSA,
@@ -914,72 +883,6 @@ cc: verify-SKE-sig ( hash use-rsa sig-len -- err ) {
 	dup if fail then drop
 
 	close-elt ;
-
-\ Client certificate: start processing of anchor names.
-cc: anchor-dn-start-name-list ( -- ) {
-	if (CTX->client_auth_vtable != NULL) {
-		(*CTX->client_auth_vtable)->start_name_list(
-			CTX->client_auth_vtable);
-	}
-}
-
-\ Client certificate: start a new anchor DN (length is 16-bit).
-cc: anchor-dn-start-name ( length -- ) {
-	size_t len;
-
-	len = T0_POP();
-	if (CTX->client_auth_vtable != NULL) {
-		(*CTX->client_auth_vtable)->start_name(
-			CTX->client_auth_vtable, len);
-	}
-}
-
-\ Client certificate: push some data for current anchor DN.
-cc: anchor-dn-append-name ( length -- ) {
-	size_t len;
-
-	len = T0_POP();
-	if (CTX->client_auth_vtable != NULL) {
-		(*CTX->client_auth_vtable)->append_name(
-			CTX->client_auth_vtable, ENG->pad, len);
-	}
-}
-
-\ Client certificate: end current anchor DN.
-cc: anchor-dn-end-name ( -- ) {
-	if (CTX->client_auth_vtable != NULL) {
-		(*CTX->client_auth_vtable)->end_name(
-			CTX->client_auth_vtable);
-	}
-}
-
-\ Client certificate: end list of anchor DN.
-cc: anchor-dn-end-name-list ( -- ) {
-	if (CTX->client_auth_vtable != NULL) {
-		(*CTX->client_auth_vtable)->end_name_list(
-			CTX->client_auth_vtable);
-	}
-}
-
-\ Client certificate: obtain the client certificate chain.
-cc: get-client-chain ( auth_types -- ) {
-	uint32_t auth_types;
-
-	auth_types = T0_POP();
-	if (CTX->client_auth_vtable != NULL) {
-		br_ssl_client_certificate ux;
-
-		(*CTX->client_auth_vtable)->choose(CTX->client_auth_vtable,
-			CTX, auth_types, &ux);
-		CTX->auth_type = (unsigned char)ux.auth_type;
-		CTX->hash_id = (unsigned char)ux.hash_id;
-		ENG->chain = ux.chain;
-		ENG->chain_len = ux.chain_len;
-	} else {
-		CTX->hash_id = 0;
-		ENG->chain_len = 0;
-	}
-}
 
 \ Parse CertificateRequest. Header has already been read.
 : read-contents-CertificateRequest ( lim -- )
@@ -1043,26 +946,7 @@ cc: get-client-chain ( auth_types -- ) {
 	then
 
 	\ Parse list of anchor DN.
-	anchor-dn-start-name-list
-	read16 open-elt
-	begin dup while
-		read16 open-elt
-		dup anchor-dn-start-name
-
-		\ We read the DN by chunks through the pad, so
-		\ as to use the existing reading function (read-blob)
-		\ that also ensures proper hashing.
-		begin
-			dup while
-			dup 256 > if 256 else dup then { len }
-			addr-pad len read-blob
-			len anchor-dn-append-name
-		repeat
-		close-elt
-		anchor-dn-end-name
-	repeat
-	close-elt
-	anchor-dn-end-name-list
+	read-anchor-names
 
 	\ We should have reached the message end.
 	close-elt
@@ -1154,17 +1038,8 @@ cc: do-client-sign ( -- sig_len ) {
 
 \ =======================================================================
 
-\ Perform a handshake.
-: do-handshake ( -- )
-	0 addr-application_data set8
-	22 addr-record_type_out set8
-	0 addr-selected_protocol set16
-	multihash-init
-
-	write-ClientHello
-	flush-record
-	read-ServerHello
-
+\ Perform the handshake after the ServerHello.
+: finish-handshake ( resume -- )
 	if
 		\ Session resumption.
 		-1 read-CCS-Finished
@@ -1238,6 +1113,17 @@ cc: do-client-sign ( -- sig_len ) {
 	1 addr-application_data set8
 	23 addr-record_type_out set8 ;
 
+\ Perform a handshake.
+: do-handshake ( -- )
+	0 addr-application_data set8
+	22 addr-record_type_out set8
+	0 addr-selected_protocol set16
+	multihash-init
+
+	write-ClientHello
+	flush-record
+	read-ServerHello finish-handshake ;
+
 \ Read a HelloRequest message.
 : read-HelloRequest ( -- )
 	\ A HelloRequest has length 0 and type 0.
@@ -1245,11 +1131,8 @@ cc: do-client-sign ( -- sig_len ) {
 	if ERR_UNEXPECTED fail then
 	if ERR_BAD_HANDSHAKE fail then ;
 
-\ Entry point.
-: main ( -- ! )
-	\ Perform initial handshake.
-	do-handshake
-
+\ Process events after the initial handshake.
+: serve ( -- ! )
 	begin
 		\ Wait for further invocation. At that point, we should
 		\ get either an explicit call for renegotiation, or
@@ -1288,3 +1171,16 @@ cc: do-client-sign ( -- sig_len ) {
 		endcase
 	again
 	;
+
+\ Entry point.
+: main ( -- ! )
+	do-handshake serve ;
+
+\ Entry point when the ClientHello was sent by the TLS 1.3 client handshake
+\ processor, and the server selected an older version. The ServerHello was
+\ read up to and including the cipher suite. Renegotiation is disabled, since
+\ the ClientHello that it would send is not the one of the TLS 1.3 processor.
+: main_server_hello ( lim suite -- ! )
+	0 read-ServerHello-end
+	1 addr-reneg set8
+	finish-handshake serve ;

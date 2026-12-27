@@ -1131,6 +1131,92 @@ test_HKDF(void)
 }
 
 /*
+ * Key schedule test: 'salt' and 'ikm' are for HKDF-Extract (an empty string
+ * is for the default values), 'label' and 'data' for HKDF-Expand-Label.
+ */
+static void
+test_TLS13_extract(const char *salthex, const char *ikmhex, const char *refhex)
+{
+	unsigned char salt[32], ikm[32], ref[32], tmp[32];
+	size_t salt_len, ikm_len;
+
+	salt_len = hextobin(salt, salthex);
+	ikm_len = hextobin(ikm, ikmhex);
+	hextobin(ref, refhex);
+	br_tls13_extract(&br_sha256_vtable, salt_len == 0 ? NULL : salt,
+		ikm_len == 0 ? NULL : ikm, ikm_len, tmp);
+	check_equals("KAT TLS 1.3 extract", tmp, ref, sizeof ref);
+	printf(".");
+	fflush(stdout);
+}
+
+static void
+test_TLS13_expand(const char *secrethex, const char *label,
+	const char *datahex, const char *refhex)
+{
+	unsigned char secret[32], data[32], ref[100], tmp[100];
+	size_t data_len, len;
+
+	hextobin(secret, secrethex);
+	data_len = hextobin(data, datahex);
+	len = hextobin(ref, refhex);
+	br_tls13_expand_label(&br_sha256_vtable, secret,
+		label, data, data_len, tmp, len);
+	check_equals("KAT TLS 1.3 expand", tmp, ref, len);
+	printf(".");
+	fflush(stdout);
+}
+
+static void
+test_TLS13_key_schedule(void)
+{
+	/*
+	 * Values from RFC 8448, section 3, except the last one: an output
+	 * which is longer than the hash function output.
+	 */
+	unsigned char secret[32], ref[32], tmp[32];
+
+	printf("Test TLS 1.3 key schedule: ");
+	fflush(stdout);
+
+	test_TLS13_extract("", "",
+		"33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
+	hextobin(secret, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
+	hextobin(ref, "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba");
+	br_tls13_next_stage(&br_sha256_vtable, secret, tmp);
+	check_equals("KAT TLS 1.3 next stage", tmp, ref, sizeof ref);
+	test_TLS13_extract(
+		"6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
+		"8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d",
+		"1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac");
+	test_TLS13_expand(
+		"1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac",
+		"s hs traffic",
+		"860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+	test_TLS13_extract(
+		"43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4",
+		"",
+		"18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919");
+	test_TLS13_expand(
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+		"key", "", "3fce516009c21727d0f2e4e86ee403bc");
+	test_TLS13_expand(
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+		"iv", "", "5d313eb2671276ee13000b30");
+	test_TLS13_expand(
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+		"exporter", "0102", 
+		"dc6eba9c347aab7324ac04b14ff70a2f67a724ee04f90f53670fe995313f5308"
+		"28750fb3d8f81bef67b0fbf98f34303382669d9f7dc0cfd14b4f7f05ca8a21a3"
+		"10b3b3b0eb211180a7b24ea926d31d27e8744befb9907f7300b84c4cf2a16d8b"
+		"38cecb4f");
+
+	printf(" done.\n");
+	fflush(stdout);
+}
+
+/*
  * Known-answer test vectors for SHAKE128, from the NIST validation test
  * suite. Each vector is a pair (input,output).
  */
@@ -9391,6 +9477,7 @@ static const struct {
 	STU(multihash),
 	STU(HMAC),
 	STU(HKDF),
+	STU(TLS13_key_schedule),
 	STU(SHAKE),
 	STU(HMAC_DRBG),
 	STU(AESCTR_DRBG),

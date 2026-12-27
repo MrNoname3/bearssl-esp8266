@@ -2347,6 +2347,26 @@ int br_ssl_key_export(br_ssl_engine_context *cc,
 	void *dst, size_t len, const char *label,
 	const void *context, size_t context_len);
 
+/**
+ * \brief Export key material from a connected SSL engine (TLS 1.3).
+ *
+ * This is the counterpart of `br_ssl_key_export()` for a connection which
+ * uses TLS 1.3 (RFC 8446, section 7.5); `br_ssl_engine_get_version()` tells
+ * which of the two functions applies. In TLS 1.3, the output is the same
+ * without a context value and with an empty one.
+ *
+ * \param cc            SSL engine context.
+ * \param dst           destination buffer for exported key.
+ * \param len           exported key length (in bytes, up to 8160).
+ * \param label         disambiguation label (up to 249 characters).
+ * \param context       context value (or `NULL`).
+ * \param context_len   context length (in bytes).
+ * \return  1 on success, 0 on error.
+ */
+int br_ssl_key_export_tls13(br_ssl_engine_context *cc,
+	void *dst, size_t len, const char *label,
+	const void *context, size_t context_len);
+
 /*
  * Pre-declaration for the SSL client context.
  */
@@ -2516,6 +2536,10 @@ struct br_ssl_client_certificate_class_ {
 	 *   - If static ECDH is supported, with an ECDSA-signed certificate,
 	 *     then bit 17 is set.
 	 *
+	 *   - In TLS 1.3, there is no static ECDH, and RSA signatures are
+	 *     RSA/PSS signatures: if these are supported with hash function
+	 *     x (which is then also the one of MGF1), then bit 16+x is set.
+	 *
 	 * Notes:
 	 *
 	 *   - When using TLS 1.0 or 1.1, the hash function for RSA
@@ -2527,6 +2551,10 @@ struct br_ssl_client_certificate_class_ {
 	 *     can support. The actual server list can be obtained with
 	 *     `br_ssl_client_get_server_hashes()`; that list may be used
 	 *     to select the certificate chain to send to the server.
+	 *
+	 *   - When using TLS 1.3, only SHA-256, SHA-384 and SHA-512 are
+	 *     used, and the hash function for ECDSA must be the one that
+	 *     matches the curve: P-256, P-384 and P-521, respectively.
 	 *
 	 * \param pctx         certificate handler context.
 	 * \param cc           SSL client context.
@@ -2669,6 +2697,25 @@ typedef struct {
 } br_ssl_client_certificate_ec_context;
 
 /**
+ * \brief A single-chain RSA client certificate handler, with RSA/PSS.
+ *
+ * This is the handler of `br_ssl_client_certificate_rsa_context`, extended
+ * with the RSA/PSS signatures of TLS 1.3.
+ *
+ * Apart from the first field (vtable pointer), its contents are
+ * opaque and shall not be accessed directly.
+ */
+typedef struct {
+	/** \brief The PKCS#1 v1.5 handler, with the pointer to vtable. */
+	br_ssl_client_certificate_rsa_context rsa;
+#ifndef BR_DOXYGEN_IGNORE
+	const br_ssl_client_certificate_class *rsa_vtable;
+	br_rsa_pss_sign irsapsssign;
+	br_ssl_client_context *cc;
+#endif
+} br_ssl_client_certificate_rsapss_context;
+
+/**
  * \brief Context structure for a SSL client.
  *
  * The first field (called `eng`) is the SSL engine; all functions that
@@ -2726,6 +2773,7 @@ struct br_ssl_client_context_ {
 		const br_ssl_client_certificate_class *vtable;
 		br_ssl_client_certificate_rsa_context single_rsa;
 		br_ssl_client_certificate_ec_context single_ec;
+		br_ssl_client_certificate_rsapss_context single_rsapss;
 	} client_auth;
 
 	/*
@@ -2935,8 +2983,10 @@ int br_ssl_client_reset(br_ssl_client_context *cc,
  * The two handshakes are separate: an application which calls only one of
  * the two reset functions does not link the code of the other.
  *
- * Session resumption, early data and client certificates are not supported;
- * a server which requests a client certificate receives an empty one.
+ * Session resumption and early data are not supported. If the server
+ * requests a client certificate, then the configured certificate handler is
+ * used; for an RSA key, it must support RSA/PSS (see
+ * `br_ssl_client_set_single_rsapss()`), otherwise no certificate is sent.
  *
  * \param cc            client context.
  * \param server_name   target server name, or `NULL`.
@@ -2946,10 +2996,31 @@ int br_ssl_client_reset_tls13(br_ssl_client_context *cc,
 	const char *server_name);
 
 /**
+ * \brief Prepare or reset a client context for a new connection with
+ * TLS 1.3 or an older version.
+ *
+ * The client offers TLS 1.3, and all older versions down to the minimum
+ * version set with `br_ssl_engine_set_versions()`; the server selects one of
+ * them. The configured cipher suites must include some for TLS 1.3, and some
+ * for the older versions; the algorithms for both must be set. See
+ * `br_ssl_client_init_full_any_version()` for a complete setup.
+ *
+ * An application which calls this function links the code of both
+ * handshakes. Neither session resumption nor renegotiation is supported.
+ *
+ * \param cc            client context.
+ * \param server_name   target server name, or `NULL`.
+ * \return  1 on success, 0 on error.
+ */
+int br_ssl_client_reset_any_version(br_ssl_client_context *cc,
+	const char *server_name);
+
+/**
  * \brief Set the RSA/PSS signature verification implementation.
  *
  * TLS 1.3 servers with an RSA key sign the handshake with RSA/PSS. If no
  * implementation is set, then only servers with an EC key are supported.
+ * When TLS 1.3 was offered, a TLS 1.2 server may use RSA/PSS too.
  *
  * \param cc        client context.
  * \param irsapss   RSA/PSS verification implementation (or `NULL`).
@@ -2980,6 +3051,22 @@ void br_ssl_client_set_default_rsapss(br_ssl_client_context *cc);
  * \param trust_anchors_num   number of trust anchors.
  */
 void br_ssl_client_init_full_tls13(br_ssl_client_context *cc,
+	br_x509_minimal_context *xc,
+	const br_x509_trust_anchor *trust_anchors, size_t trust_anchors_num);
+
+/**
+ * \brief Initialise a client context for TLS 1.2 and 1.3 with all algorithms.
+ *
+ * This is `br_ssl_client_init_full()`, completed with what TLS 1.3 needs,
+ * for a context to be used with `br_ssl_client_reset_any_version()`. The
+ * minimum version is TLS 1.2; `br_ssl_engine_set_versions()` can change it.
+ *
+ * \param cc                  client context to initialise.
+ * \param xc                  X.509 validation context to initialise.
+ * \param trust_anchors       trust anchors to use.
+ * \param trust_anchors_num   number of trust anchors.
+ */
+void br_ssl_client_init_full_any_version(br_ssl_client_context *cc,
 	br_x509_minimal_context *xc,
 	const br_x509_trust_anchor *trust_anchors, size_t trust_anchors_num);
 
@@ -3021,6 +3108,26 @@ br_ssl_client_forget_session(br_ssl_client_context *cc)
 void br_ssl_client_set_single_rsa(br_ssl_client_context *cc,
 	const br_x509_certificate *chain, size_t chain_len,
 	const br_rsa_private_key *sk, br_rsa_pkcs1_sign irsasign);
+
+/**
+ * \brief Set client certificate chain and key (single RSA case, with
+ * support for TLS 1.3).
+ *
+ * This function is similar to `br_ssl_client_set_single_rsa()`, but the key
+ * can also make the RSA/PSS signatures which TLS 1.3 requires.
+ *
+ * \param cc            SSL client context.
+ * \param chain         client certificate chain (SSL order: EE comes first).
+ * \param chain_len     client chain length (number of certificates).
+ * \param sk            client private key.
+ * \param irsasign      RSA signature implementation (PKCS#1 v1.5); it may be
+ *                      `NULL` if only TLS 1.3 is used.
+ * \param irsapsssign   RSA signature implementation (PSS).
+ */
+void br_ssl_client_set_single_rsapss(br_ssl_client_context *cc,
+	const br_x509_certificate *chain, size_t chain_len,
+	const br_rsa_private_key *sk, br_rsa_pkcs1_sign irsasign,
+	br_rsa_pss_sign irsapsssign);
 
 /*
  * \brief Set the client certificate chain and key (single EC case).

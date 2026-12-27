@@ -24,9 +24,10 @@
 
 #include "inner.h"
 
-/* see bearssl_ssl.h */
+/* see inner.h */
 int
-br_ssl_client_reset_tls13(br_ssl_client_context *cc, const char *server_name)
+br_ssl_client13_start(br_ssl_client_context *cc, const char *server_name,
+	void (*hsinit)(void *), void (*hsrun)(void *))
 {
 	size_t n;
 
@@ -39,11 +40,7 @@ br_ssl_client_reset_tls13(br_ssl_client_context *cc, const char *server_name)
 		return 0;
 	}
 
-	/*
-	 * There is no renegotiation in TLS 1.3.
-	 */
-	cc->eng.reneg = 1;
-	br_ssl_engine_add_flags(&cc->eng, BR_OPT_NO_RENEGOTIATION);
+	cc->eng.reneg = 0;
 
 	/*
 	 * The record which contains the first ClientHello should use the
@@ -62,7 +59,14 @@ br_ssl_client_reset_tls13(br_ssl_client_context *cc, const char *server_name)
 		memcpy(cc->eng.server_name, server_name, n);
 	}
 
-	br_ssl_engine_hs_reset(&cc->eng,
-		br_ssl_hs_client13_init_main, br_ssl_hs_client13_run);
+	br_ssl_engine_hs_reset(&cc->eng, hsinit, hsrun);
 	return br_ssl_engine_last_error(&cc->eng) == BR_ERR_OK;
+}
+
+/* see bearssl_ssl.h */
+int
+br_ssl_client_reset_tls13(br_ssl_client_context *cc, const char *server_name)
+{
+	return br_ssl_client13_start(cc, server_name,
+		br_ssl_hs_client13_init_main, br_ssl_hs_client13_run);
 }
