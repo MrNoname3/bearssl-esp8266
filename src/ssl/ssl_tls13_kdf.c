@@ -50,32 +50,40 @@ br_tls13_expand_label(const br_hash_class *h, const void *secret,
 	const char *label, const void *data, size_t data_len,
 	void *out, size_t out_len)
 {
-	/*
-	 * Since the output is never longer than the hash output, a single
-	 * HMAC invocation, with counter value 1, is enough.
-	 */
 	static const char prefix[] = "tls13 ";
 
 	br_hmac_key_context kc;
 	br_hmac_context hc;
-	unsigned char tmp[64];
-	size_t label_len;
+	unsigned char head[3], tmp[64], *buf;
+	size_t label_len, hlen, clen;
+	unsigned char x;
 
 	label_len = strlen(label);
-	br_hmac_key_init(&kc, h, secret, br_digest_size(h));
-	br_hmac_init(&hc, &kc, 0);
-	br_enc16be(tmp, out_len);
-	tmp[2] = (unsigned char)((sizeof prefix) - 1 + label_len);
-	br_hmac_update(&hc, tmp, 3);
-	br_hmac_update(&hc, prefix, (sizeof prefix) - 1);
-	br_hmac_update(&hc, label, label_len);
-	tmp[0] = (unsigned char)data_len;
-	br_hmac_update(&hc, tmp, 1);
-	br_hmac_update(&hc, data, data_len);
-	tmp[0] = 1;
-	br_hmac_update(&hc, tmp, 1);
-	br_hmac_out(&hc, tmp);
-	memcpy(out, tmp, out_len);
+	hlen = br_digest_size(h);
+	br_hmac_key_init(&kc, h, secret, hlen);
+	br_enc16be(head, out_len);
+	head[2] = (unsigned char)((sizeof prefix) - 1 + label_len);
+	buf = out;
+	for (x = 1; out_len > 0; x ++) {
+		unsigned char y;
+
+		br_hmac_init(&hc, &kc, 0);
+		if (x > 1) {
+			br_hmac_update(&hc, tmp, hlen);
+		}
+		br_hmac_update(&hc, head, sizeof head);
+		br_hmac_update(&hc, prefix, (sizeof prefix) - 1);
+		br_hmac_update(&hc, label, label_len);
+		y = (unsigned char)data_len;
+		br_hmac_update(&hc, &y, 1);
+		br_hmac_update(&hc, data, data_len);
+		br_hmac_update(&hc, &x, 1);
+		br_hmac_out(&hc, tmp);
+		clen = out_len < hlen ? out_len : hlen;
+		memcpy(buf, tmp, clen);
+		buf += clen;
+		out_len -= clen;
+	}
 }
 
 /* see inner.h */

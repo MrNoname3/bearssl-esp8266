@@ -78,6 +78,18 @@ cc_choose(const br_ssl_client_certificate_class **pctx,
 	 * hash function.
 	 */
 	x = br_ssl_choose_hash((unsigned)(auth_types >> 8));
+	if (cc->eng.session.version >= BR_TLS13) {
+		/*
+		 * TLS 1.3 pairs each hash function with a curve: SHA-256
+		 * (identifier 4) with P-256 (23), and so on.
+		 */
+		x = zc->sk->curve - 19;
+		if (x < br_sha256_ID || x > br_sha512_ID
+			|| ((auth_types >> (8 + x)) & 1) == 0)
+		{
+			x = 0;
+		}
+	}
 	if (x == 0 || (zc->allowed_usages & BR_KEYTYPE_SIGN) == 0) {
 		memset(choices, 0, sizeof *choices);
 		return;

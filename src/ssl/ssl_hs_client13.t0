@@ -22,15 +22,10 @@
 
 \ ----------------------------------------------------------------------
 \ Handshake processor for a TLS 1.3 client (RFC 8446).
-\ The common T0 code (ssl_hs_common.t0) shall be read first.
+\ The common T0 code (ssl_hs_common.t0, then ssl_hs_client_common.t0)
+\ shall be read first.
 
 preamble {
-
-/*
- * This macro evaluates to a pointer to the client context, under that
- * specific name (see ssl_hs_client.t0).
- */
-#define CTX  ((br_ssl_client_context *)ENG)
 
 /*
  * IMPLEMENTATION NOTES
@@ -45,7 +40,8 @@ preamble {
  *                            CertificateVerify is read
  *                         3. client application traffic secret, until the
  *                            client's Finished is sent
- *   session.master_secret master secret, until the server's Finished
+ *   session.master_secret 1. master secret, until the server's Finished
+ *                         2. exporter master secret
  *
  * The current traffic secrets are in the record contexts.
  */
@@ -159,19 +155,41 @@ switch_handshake_keys(br_ssl_client_context *ctx, size_t point_len)
 }
 
 /*
+ * Compute the hash value which is signed in a CertificateVerify, for the
+ * provided transcript hash: the signed contents are 64 spaces, then the
+ * label with its terminating zero, then the transcript hash.
+ */
+static void
+hash_CV(br_ssl_client_context *ctx, const br_hash_class *h,
+	int from_client, const unsigned char *th, void *out)
+{
+	static const char suffix[] = " CertificateVerify";
+
+	br_hash_compat_context hc;
+	unsigned char tmp[64];
+
+	memset(tmp, 0x20, sizeof tmp);
+	hc.vtable = h;
+	h->init(&hc.vtable);
+	h->update(&hc.vtable, tmp, sizeof tmp);
+	h->update(&hc.vtable,
+		from_client ? "TLS 1.3, client" : "TLS 1.3, server", 15);
+	h->update(&hc.vtable, suffix, sizeof suffix);
+	h->update(&hc.vtable, th, br_digest_size(suite_hash(ctx)));
+	h->out(&hc.vtable, out);
+}
+
+/*
  * Verify the signature of the server's CertificateVerify, which is in
  * the pad. The transcript hash is in ecdhe_point.
  */
 static int
 verify_CV_sig(br_ssl_client_context *ctx, unsigned alg, size_t sig_len)
 {
-	static const char label[] = "TLS 1.3, server CertificateVerify";
-
 	const br_x509_class **xc;
 	const br_x509_pkey *pk;
 	const br_hash_class *h;
-	br_hash_compat_context hc;
-	unsigned char hv[64], pad[64];
+	unsigned char hv[64];
 	unsigned usages;
 	int hash_id;
 	size_t hlen;
@@ -209,18 +227,7 @@ verify_CV_sig(br_ssl_client_context *ctx, unsigned alg, size_t sig_len)
 		return BR_ERR_INVALID_ALGORITHM;
 	}
 
-	/*
-	 * The signed contents are 64 spaces, then the label with its
-	 * terminating zero, then the transcript hash.
-	 */
-	memset(pad, 0x20, sizeof pad);
-	hc.vtable = h;
-	h->init(&hc.vtable);
-	h->update(&hc.vtable, pad, sizeof pad);
-	h->update(&hc.vtable, label, sizeof label);
-	h->update(&hc.vtable, ctx->eng.ecdhe_point,
-		br_digest_size(suite_hash(ctx)));
-	h->out(&hc.vtable, hv);
+	hash_CV(ctx, h, 0, ctx->eng.ecdhe_point, hv);
 	hlen = br_digest_size(h);
 
 	if (pk->key_type == BR_KEYTYPE_RSA) {
@@ -239,6 +246,25 @@ verify_CV_sig(br_ssl_client_context *ctx, unsigned alg, size_t sig_len)
 	return 0;
 }
 
+/*
+ * Compute the signature of our own CertificateVerify, over the current
+ * transcript, into the pad. Returned value is the signature length, or 0
+ * on error.
+ */
+static size_t
+make_CV_sig(br_ssl_client_context *ctx)
+{
+	const br_hash_class *h;
+	unsigned char th[64];
+
+	h = br_multihash_getimpl(&ctx->eng.mhash, ctx->hash_id);
+	transcript_hash(ctx, th);
+	hash_CV(ctx, h, 1, th, ctx->eng.pad);
+	return (*ctx->client_auth_vtable)->do_sign(ctx->client_auth_vtable,
+		ctx->hash_id, br_digest_size(h),
+		ctx->eng.pad, sizeof ctx->eng.pad);
+}
+
 }
 
 \ =======================================================================
@@ -247,11 +273,6 @@ verify_CV_sig(br_ssl_client_context *ctx, unsigned alg, size_t sig_len)
 cc: suite13? ( suite -- bool ) {
 	unsigned suite = T0_POP();
 	T0_PUSHi(-(br_ssl_engine_tls13_hash(ENG, suite) != NULL));
-}
-
-\ Test support for RSA/PSS signatures.
-cc: supports-rsapss? ( -- bool ) {
-	T0_PUSHi(-(CTX->irsapss != 0));
 }
 
 \ Make a new ephemeral key pair for the current group; the public key
@@ -305,6 +326,14 @@ cc: server-random= ( data-addr -- bool ) {
 	size_t addr = (size_t)T0_POP();
 	T0_PUSHi(-(memcmp(ENG->server_random, &t0_datablock[addr],
 		sizeof ENG->server_random) == 0));
+}
+
+\ Test whether the server random ends with one of the two values which a
+\ TLS 1.3 server uses when it selects an older version.
+cc: server-downgrade? ( -- bool ) {
+	T0_PUSHi(-(br_dec32be(ENG->server_random + 24) == 0x444F574E
+		&& (br_dec32be(ENG->server_random + 28) >> 1)
+			== (0x47524400 >> 1)));
 }
 
 \ Restart the transcript upon a HelloRetryRequest: the first ClientHello
@@ -363,9 +392,10 @@ cc: compute-Finished13 ( from_client -- len ) {
 	T0_PUSH(hlen);
 }
 
-\ Derive the application traffic secrets from the transcript up to the
-\ server's Finished, and switch to application keys for incoming records.
-\ The client's secret is put in ecdhe_point.
+\ Derive the application traffic secrets and the exporter master secret from
+\ the transcript up to the server's Finished, and switch to application keys
+\ for incoming records. The client's secret is put in ecdhe_point; the
+\ exporter master secret replaces the master secret.
 cc: switch-application-in ( -- ) {
 	const br_hash_class *h;
 	unsigned char hv[64], ts[64];
@@ -378,14 +408,43 @@ cc: switch-application-in ( -- ) {
 	br_ssl_engine_switch_tls13_in(ENG, ts, 0);
 	br_tls13_expand_label(h, ENG->session.master_secret,
 		"c ap traffic", hv, hlen, ENG->ecdhe_point, hlen);
-	memset(ENG->session.master_secret, 0,
-		sizeof ENG->session.master_secret);
+	br_tls13_expand_label(h, ENG->session.master_secret,
+		"exp master", hv, hlen, ENG->session.master_secret, hlen);
 }
 
 \ Switch to application keys for outgoing records.
 cc: switch-application-out ( -- ) {
 	br_ssl_engine_switch_tls13_out(ENG, ENG->ecdhe_point);
 	memset(ENG->ecdhe_point, 0, sizeof ENG->ecdhe_point);
+}
+
+\ Discard the client certificate chain unless its signature algorithm is one
+\ of those which the server accepts ('auth-types', as in get-client-chain).
+\ This happens with a certificate handler which is for older versions only.
+cc: check-client-chain ( auth_types -- ) {
+	uint32_t auth_types = T0_POP();
+	unsigned x = CTX->hash_id;
+
+	if (x > br_sha512_ID || ((auth_types
+		>> (x + (CTX->auth_type == BR_AUTH_RSA ? 16 : 8))) & 1) == 0)
+	{
+		ENG->chain_len = 0;
+	}
+}
+
+\ Get the number of certificates which remain to be sent.
+cc: chain-length ( -- num ) {
+	T0_PUSH(ENG->chain_len);
+}
+
+\ Compute the signature for our CertificateVerify, into the pad.
+cc: make-CV-sig ( -- sig-len ) {
+	size_t sig_len = make_CV_sig(CTX);
+	if (sig_len == 0) {
+		br_ssl_engine_fail(ENG, BR_ERR_INVALID_ALGORITHM);
+		T0_CO();
+	}
+	T0_PUSH(sig_len);
 }
 
 \ Replace the incoming traffic secret with the next one.
@@ -441,14 +500,6 @@ cc: update-key-out ( -- ) {
 	then
 	addr-ecdhe_curve set8 ;
 
-\ Length of SNI extension.
-: ext-sni-length ( -- len )
-	addr-server_name strlen dup if 9 + then ;
-
-\ Length of Maximum Fragment Length extension.
-: ext-frag-length ( -- len )
-	addr-log_max_frag_len get8 14 = if 0 else 5 then ;
-
 \ Write the signature algorithms for one family: SHA-256, SHA-384 and
 \ SHA-512, if supported. If 'psshi' is zero, then the hash function is in
 \ the high byte, and 'sign' in the low byte (ECDSA, and RSA PKCS#1 v1.5);
@@ -488,29 +539,15 @@ cc: update-key-out ( -- ) {
 	repeat
 	drop x ;
 
-\ Length of ALPN extension.
-cc: ext-ALPN-length ( -- len ) {
-	size_t u, len;
-
-	if (ENG->protocol_names_num == 0) {
-		T0_PUSH(0);
-		T0_RET();
-	}
-	len = 6;
-	for (u = 0; u < ENG->protocol_names_num; u ++) {
-		len += 1 + strlen(ENG->protocol_names[u]);
-	}
-	T0_PUSH(len);
-}
-
-\ Process the configured cipher suites: write those which are for TLS 1.3
-\ if 'emit' is non-zero, and return their number.
-: hello-suites ( emit -- num )
-	{ emit }
+\ Process the configured cipher suites: write them if 'emit' is non-zero, and
+\ return their number. Suites for older versions are skipped, unless 'tls12'
+\ is non-zero.
+: hello-suites ( emit tls12 -- num )
+	{ emit tls12 }
 	0 { num }
 	0 begin dup addr-suites_num get8 < while
 		dup 1 << addr-suites_buf + get16
-		dup suite13? if
+		dup suite13? tls12 or if
 			emit if dup write16 then
 			num 1+ >num
 		then
@@ -521,19 +558,27 @@ cc: ext-ALPN-length ( -- len ) {
 \ Write handshake message: ClientHello. The client random must have been
 \ generated. If 'cookie-len' is non-zero, then the pad contains a cookie
 \ to send back; it is written first, since the pad is also used for
-\ the other extensions.
-: write-ClientHello ( cookie-len -- )
-	{ cookie-len }
-	0 hello-suites { num-suites }
+\ the other extensions. If 'tls12' is non-zero, then older versions are
+\ offered too, down to the configured minimum version.
+: write-ClientHello ( cookie-len tls12 -- )
+	{ cookie-len tls12 }
+	0 tls12 hello-suites { num-suites }
 	num-suites ifnot ERR_BAD_CIPHER_SUITE fail then
 	0 all-sign-algos { sign-len }
 	sign-len ifnot ERR_INVALID_ALGORITHM fail then
 	num-curves 1 << { curves-len }
 	key-share-length { share-len }
 
-	\ Total length of extensions: supported_versions (7), signature
+	\ Length of the list of versions.
+	tls12 if 0x0305 addr-version_min get16 - 1 << else 2 then
+	{ versions-len }
+
+	\ Total length of extensions: supported_versions, signature
 	\ algorithms, supported groups, key share, and the optional ones.
-	7 sign-len 6 + + curves-len 6 + + share-len 10 + +
+	\ For older versions, there are also two extensions with a fixed
+	\ length: secure renegotiation (5) and point formats (6).
+	versions-len 5 + tls12 11 and +
+	sign-len 6 + + curves-len 6 + + share-len 10 + +
 	cookie-len dup if 6 + then +
 	ext-sni-length + ext-frag-length + ext-ALPN-length +
 	{ ext-len }
@@ -549,7 +594,7 @@ cc: ext-ALPN-length ( -- len ) {
 
 	\ Cipher suites.
 	num-suites 1 << write16
-	-1 hello-suites drop
+	-1 tls12 hello-suites drop
 
 	\ Compression methods (only "null" compression).
 	1 write8 0 write8
@@ -590,7 +635,21 @@ cc: ext-ALPN-length ( -- len ) {
 	sign-len write16
 	-1 all-sign-algos drop
 	0x002B write16                         \ supported versions
-	3 write16 2 write8 0x0304 write16
+	versions-len 1+ write16
+	versions-len write8
+	0x0304
+	begin versions-len while
+		dup write16 1-
+		versions-len 2- >versions-len
+	repeat
+	drop
+	tls12 if
+		0xFF01 write16                 \ secure renegotiation
+		1 write16 0 write8
+		0x000B write16                 \ point formats
+		2 write16
+		0x0100 write16                 \ value: 1 format: uncompressed
+	then
 	0x0033 write16                         \ key share
 	share-len 6 + write16
 	share-len 4 + write16
@@ -618,13 +677,33 @@ cc: ext-ALPN-length ( -- len ) {
 : once ( flag -- 0 )
 	ifnot ERR_EXTRA_EXTENSION fail then 0 ;
 
+\ Continue the handshake with the processor for older versions. The caller
+\ of this processor starts it when the version is set, with the remaining
+\ length of the ServerHello and the cipher suite, which are on the stack.
+: switch-to-older-version ( lim suite version -- ! )
+	dup addr-version_min get16 < over 0x0303 > or if
+		ERR_UNSUPPORTED_VERSION fail
+	then
+	dup addr-version_in get16 <> if ERR_BAD_VERSION fail then
+
+	\ A server which supports TLS 1.3 marks its random value when it
+	\ selects an older version; this means that our ClientHello was
+	\ altered on its way.
+	server-downgrade? if ERR_BAD_VERSION fail then
+
+	dup addr-version_out set16
+	addr-version set16
+	begin co again ;
+
 \ Read a ServerHello or a HelloRetryRequest; 'hrr' is 0 in the first
 \ case, -1 in the second. After a ServerHello, handshake keys are active.
 \ After a HelloRetryRequest, the current group was updated, and the pad
 \ contains the cookie, if 'cookie-len' is not 0.
 \ 'retried' is non-zero if a HelloRetryRequest was already received.
-: read-ServerHello ( retried -- cookie-len hrr )
-	{ retried }
+\ 'tls12' is non-zero if older versions were offered; if the server selects
+\ one of them, then this word does not return.
+: read-ServerHello ( retried tls12 -- cookie-len hrr )
+	{ retried tls12 }
 	save-hello-hash
 
 	skip-CCS
@@ -633,20 +712,28 @@ cc: ext-ALPN-length ( -- len ) {
 
 	\ With an older protocol version, this field has that version.
 	\ TLS 1.3 uses the value for TLS 1.2 here, and an extension.
-	read16 0x0303 = ifnot ERR_UNSUPPORTED_VERSION fail then
+	read16 { version }
 	addr-server_random 32 read-blob
 	HRR-random server-random= { hrr }
 	hrr retried and if ERR_UNEXPECTED fail then
 
 	\ The session ID that we sent is empty; a non-empty one means
 	\ that this is an older version.
-	read8 if ERR_UNSUPPORTED_VERSION fail then
+	read8 { idlen }
+	idlen 32 > if ERR_OVERSIZED_ID fail then
+	addr-session_id idlen read-blob
 
 	\ The cipher suite must be one that we sent. It cannot change
 	\ after a HelloRetryRequest.
 	read16 { suite }
 	suite scan-suite 0< if ERR_BAD_CIPHER_SUITE fail then
-	suite suite13? ifnot ERR_UNSUPPORTED_VERSION fail then
+	suite suite13? ifnot
+		tls12 ifnot ERR_UNSUPPORTED_VERSION fail then
+		retried if ERR_UNEXPECTED fail then
+		idlen addr-session_id_len set8
+		suite version switch-to-older-version
+	then
+	version 0x0303 <> idlen or if ERR_UNSUPPORTED_VERSION fail then
 	retried suite addr-cipher_suite get16 <> and if
 		ERR_BAD_CIPHER_SUITE fail
 	then
@@ -734,21 +821,6 @@ cc: ext-ALPN-length ( -- len ) {
 		0 0
 	then ;
 
-\ Read the ALPN extension from the server. It must contain a single name,
-\ and that name must match one of our names.
-: read-ALPN-from-server ( lim -- lim )
-	read16 open-elt
-	read16 open-elt
-	read8 addr-pad swap dup { len } read-blob
-	close-elt
-	close-elt
-	len test-protocol-name dup 0< if
-		3 flag? if ERR_UNEXPECTED fail then
-		drop
-	else
-		1+ addr-selected_protocol set16
-	then ;
-
 \ Read EncryptedExtensions.
 : read-EncryptedExtensions ( -- )
 	read-handshake-header 8 = ifnot ERR_UNEXPECTED fail then
@@ -833,32 +905,99 @@ cc: ext-ALPN-length ( -- len ) {
 	addr-pad dup 64 + len memcmp ifnot ERR_BAD_FINISHED fail then
 	check-record-end ;
 
-\ Read a CertificateRequest; the header was already read. All its contents
-\ are ignored: we have no certificate to send. During the handshake, the
-\ request context must be empty.
+\ Read a CertificateRequest; the header was already read. The certificate
+\ handler then selects the chain to send, if any.
 : read-contents-CertificateRequest ( lim -- )
+	\ The request context is empty during the handshake.
 	read8 if ERR_BAD_PARAM fail then
-	read-ignore-16
-	close-elt ;
+	-1 { ok-algos }
+	-1 { ok-names }
+	0 { auth-types }
+	read16 open-elt
+	begin dup while
+		read16
+		case
+			\ Signature algorithms. We keep only those that
+			\ apply to TLS 1.3, i.e. ECDSA and RSA/PSS with
+			\ the hash functions that we support, from
+			\ SHA-256 to SHA-512.
+			0x000D of
+				ok-algos once >ok-algos
+				read16 open-elt
+				read-list-sign-algos
+				supported-hash-functions drop 0x70 and
+				dup 8 << swap 16 << or and >auth-types
+				close-elt
+			endof
 
-\ Perform the handshake.
-: do-handshake ( -- )
+			\ Names of the trust anchors.
+			0x002F of
+				ok-names once >ok-names
+				read16 open-elt
+				read-anchor-names
+				close-elt
+			endof
+
+			\ Unknown extensions are ignored.
+			drop read-ignore-16 0
+		endcase
+	repeat
+	close-elt
+	close-elt
+	ok-algos if ERR_UNEXPECTED fail then
+	ok-names if
+		anchor-dn-start-name-list
+		anchor-dn-end-name-list
+	then
+	auth-types get-client-chain
+	auth-types check-client-chain ;
+
+\ Write our Certificate message, which may be empty. Returned value is the
+\ number of certificates.
+: write-Certificate13 ( -- num )
+	chain-length { num }
+	11 write8
+	total-chain-length num 1 << +
+	dup 4 + write24 0 write8 write24
+	begin
+		begin-cert
+		dup 0< if drop num ret then write24
+		begin copy-cert-chunk dup while
+			addr-pad swap write-blob
+		repeat
+		drop
+		0 write16              \ no extension
+	again ;
+
+\ Write our CertificateVerify.
+: write-CertificateVerify13 ( -- )
+	make-CV-sig { sig-len }
+	15 write8 sig-len 4 + write24
+	addr-hash_id get8
+	addr-auth_type get8 1 = if 8 write8 write8 else write8 3 write8 then
+	sig-len write16
+	addr-pad sig-len write-blob ;
+
+\ Perform the handshake. If 'tls12' is non-zero, then older versions are
+\ offered too.
+: do-handshake ( tls12 -- )
+	{ tls12 }
 	0 addr-application_data set8
 	multihash-init
 	select-group
 	addr-client_random 32 mkrand
 
 	22 addr-record_type_out set8
-	0 write-ClientHello
+	0 tls12 write-ClientHello
 	flush-record
-	0 read-ServerHello if
+	0 tls12 read-ServerHello if
 		\ HelloRetryRequest: send another ClientHello, with the
 		\ same random value.
 		22 wait-rectype-out
 		0x0303 addr-version_out set16
-		write-ClientHello
+		tls12 write-ClientHello
 		flush-record
-		-1 read-ServerHello drop
+		-1 tls12 read-ServerHello drop
 	then
 	drop
 
@@ -878,8 +1017,7 @@ cc: ext-ALPN-length ( -- len ) {
 
 	22 wait-rectype-out
 	client-auth 13 = if
-		\ Empty Certificate message.
-		11 write8 4 write24 0 write8 0 write24
+		write-Certificate13 if write-CertificateVerify13 then
 	then
 	-1 compute-Finished13
 	20 write8 dup write24
@@ -887,6 +1025,8 @@ cc: ext-ALPN-length ( -- len ) {
 	flush-record
 	switch-application-out
 
+	\ There is no renegotiation in TLS 1.3.
+	1 addr-reneg set8
 	1 addr-application_data set8
 	23 addr-record_type_out set8 ;
 
@@ -922,9 +1062,8 @@ cc: ext-ALPN-length ( -- len ) {
 		ERR_UNEXPECTED fail
 	endcase ;
 
-\ Entry point.
-: main ( -- ! )
-	do-handshake
+\ Process events after the handshake.
+: serve ( -- ! )
 	begin
 		\ A record may contain several messages, and messages may
 		\ also have been received while we were waiting for the output
@@ -935,3 +1074,11 @@ cc: ext-ALPN-length ( -- len ) {
 		has-input? if read-post-handshake then
 	again
 	;
+
+\ Entry point: TLS 1.3 only.
+: main ( -- ! )
+	0 do-handshake serve ;
+
+\ Entry point: TLS 1.3 or an older version, at the server's choice.
+: main_any_version ( -- ! )
+	-1 do-handshake serve ;

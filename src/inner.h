@@ -2312,8 +2312,8 @@ void br_ssl_engine_switch_gcm_out(br_ssl_engine_context *cc,
  * br_tls13_extract() is HKDF-Extract; if 'ikm' is NULL then a string of
  * zeros is used. 'out' may be the same buffer as 'salt'.
  *
- * br_tls13_expand_label() is HKDF-Expand-Label. The output length must not
- * exceed the hash output length. 'out' may be the same buffer as 'secret'.
+ * br_tls13_expand_label() is HKDF-Expand-Label. 'out' may be the same buffer
+ * as 'secret' if the output length does not exceed the hash output length.
  *
  * br_tls13_next_stage() makes the salt for the next HKDF-Extract, i.e.
  * Derive-Secret() with label "derived" and no message.
@@ -2349,6 +2349,21 @@ void br_ssl_engine_switch_tls13_out(br_ssl_engine_context *cc,
  */
 void br_ssl_hs_client13_init_main(void *ctx);
 void br_ssl_hs_client13_run(void *ctx);
+
+/*
+ * Entry points for a client which supports TLS 1.3 and older versions. The
+ * TLS 1.3 processor starts the handshake; if the server selects an older
+ * version, then the other processor continues, within the ServerHello.
+ */
+void br_ssl_hs_client13_init_main_any_version(void *ctx);
+void br_ssl_hs_client_init_main_server_hello(void *ctx);
+
+/*
+ * Reset a client context for a new connection, for a handshake which the
+ * TLS 1.3 processor starts.
+ */
+int br_ssl_client13_start(br_ssl_client_context *cc, const char *server_name,
+	void (*hsinit)(void *), void (*hsrun)(void *));
 
 /*
  * Switch to ChaCha20+Poly1305 decryption for incoming records.
