@@ -1,0 +1,937 @@
+\ Copyright (c) 2026 The BearSSL contributors
+\
+\ Permission is hereby granted, free of charge, to any person obtaining 
+\ a copy of this software and associated documentation files (the
+\ "Software"), to deal in the Software without restriction, including
+\ without limitation the rights to use, copy, modify, merge, publish,
+\ distribute, sublicense, and/or sell copies of the Software, and to
+\ permit persons to whom the Software is furnished to do so, subject to
+\ the following conditions:
+\
+\ The above copyright notice and this permission notice shall be 
+\ included in all copies or substantial portions of the Software.
+\
+\ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, 
+\ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+\ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND 
+\ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+\ BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+\ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+\ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+\ SOFTWARE.
+
+\ ----------------------------------------------------------------------
+\ Handshake processor for a TLS 1.3 client (RFC 8446).
+\ The common T0 code (ssl_hs_common.t0) shall be read first.
+
+preamble {
+
+/*
+ * This macro evaluates to a pointer to the client context, under that
+ * specific name (see ssl_hs_client.t0).
+ */
+#define CTX  ((br_ssl_client_context *)ENG)
+
+/*
+ * IMPLEMENTATION NOTES
+ * ====================
+ *
+ * Some fields of the engine context have no use of their own in TLS 1.3,
+ * or only during a part of the handshake. They are used as follows:
+ *
+ *   ecdhe_curve           group of the key share which was sent
+ *   ecdhe_point           1. ephemeral private key, until the ServerHello
+ *                         2. transcript hash, while the server's
+ *                            CertificateVerify is read
+ *                         3. client application traffic secret, until the
+ *                            client's Finished is sent
+ *   session.master_secret master secret, until the server's Finished
+ *
+ * The current traffic secrets are in the record contexts.
+ */
+
+/*
+ * Get the hash function of the negotiated cipher suite.
+ */
+static const br_hash_class *
+suite_hash(br_ssl_client_context *ctx)
+{
+	return br_ssl_engine_tls13_hash(
+		&ctx->eng, ctx->eng.session.cipher_suite);
+}
+
+/*
+ * Get the current transcript hash, with the hash function of the cipher
+ * suite. Returned value is the hash length.
+ */
+static size_t
+transcript_hash(br_ssl_client_context *ctx, void *out)
+{
+	const br_hash_class *h;
+
+	h = suite_hash(ctx);
+	return br_multihash_out(&ctx->eng.mhash,
+		(h->desc >> BR_HASHDESC_ID_OFF) & BR_HASHDESC_ID_MASK, out);
+}
+
+/*
+ * Make the ephemeral key pair for the current group. The private key is
+ * kept in ecdhe_point; the public key is written in the pad. Returned
+ * value is the public key length.
+ */
+static size_t
+make_key_share(br_ssl_client_context *ctx)
+{
+	br_ec_private_key sk;
+
+	if (br_ec_keygen(&ctx->eng.rng.vtable, ctx->eng.iec, &sk,
+		ctx->eng.ecdhe_point, ctx->eng.ecdhe_curve) == 0)
+	{
+		return 0;
+	}
+	ctx->eng.ecdhe_point_len = (unsigned char)sk.xlen;
+	return br_ec_compute_pub(ctx->eng.iec, NULL, ctx->eng.pad, &sk);
+}
+
+/*
+ * Compute the shared secret from the server's key share (in the pad), and
+ * run the key schedule up to the master secret. Records are protected in
+ * both directions from now on. Returned value is 0 on success, or an
+ * error code.
+ */
+static int
+switch_handshake_keys(br_ssl_client_context *ctx, size_t point_len)
+{
+	const br_hash_class *h;
+	const br_ec_impl *iec;
+	unsigned char *point;
+	unsigned char hv[64], secret[64], ts[64];
+	size_t glen, hlen, xoff, xlen, u;
+	unsigned z;
+	int curve;
+
+	h = suite_hash(ctx);
+	hlen = br_digest_size(h);
+	iec = ctx->eng.iec;
+	curve = ctx->eng.ecdhe_curve;
+	point = ctx->eng.pad;
+	iec->generator(curve, &glen);
+	if (glen != point_len || !iec->mul(point, glen,
+		ctx->eng.ecdhe_point, ctx->eng.ecdhe_point_len, curve))
+	{
+		return BR_ERR_INVALID_ALGORITHM;
+	}
+	memset(ctx->eng.ecdhe_point, 0, sizeof ctx->eng.ecdhe_point);
+
+	/*
+	 * An all-zero output must be rejected (RFC 8446, section 7.4.2);
+	 * it is possible only with Curve25519.
+	 */
+	xoff = iec->xoff(curve, &xlen);
+	z = 0;
+	for (u = 0; u < xlen; u ++) {
+		z |= point[xoff + u];
+	}
+	if (z == 0) {
+		return BR_ERR_INVALID_ALGORITHM;
+	}
+
+	/*
+	 * Without a pre-shared key, the early secret is computed over
+	 * zeros only.
+	 */
+	br_tls13_extract(h, NULL, NULL, 0, secret);
+	br_tls13_next_stage(h, secret, secret);
+	br_tls13_extract(h, secret, point + xoff, xlen, secret);
+	memset(point, 0, glen);
+
+	transcript_hash(ctx, hv);
+	br_tls13_expand_label(h, secret, "s hs traffic",
+		hv, hlen, ts, hlen);
+	br_ssl_engine_switch_tls13_in(&ctx->eng, ts, 1);
+	br_tls13_expand_label(h, secret, "c hs traffic",
+		hv, hlen, ts, hlen);
+	br_ssl_engine_switch_tls13_out(&ctx->eng, ts);
+
+	br_tls13_next_stage(h, secret, secret);
+	br_tls13_extract(h, secret, NULL, 0, ctx->eng.session.master_secret);
+	return 0;
+}
+
+/*
+ * Verify the signature of the server's CertificateVerify, which is in
+ * the pad. The transcript hash is in ecdhe_point.
+ */
+static int
+verify_CV_sig(br_ssl_client_context *ctx, unsigned alg, size_t sig_len)
+{
+	static const char label[] = "TLS 1.3, server CertificateVerify";
+
+	const br_x509_class **xc;
+	const br_x509_pkey *pk;
+	const br_hash_class *h;
+	br_hash_compat_context hc;
+	unsigned char hv[64], pad[64];
+	unsigned usages;
+	int hash_id;
+	size_t hlen;
+
+	/*
+	 * The hash function identifier is in the high byte for ECDSA, in
+	 * the low byte for RSA/PSS; our identifiers are 4 (SHA-256) to 6
+	 * (SHA-512) in both cases. For ECDSA, the curves which are paired
+	 * with these hash functions have identifiers 23 to 25.
+	 */
+	xc = ctx->eng.x509ctx;
+	pk = (*xc)->get_pkey(xc, &usages);
+	if ((usages & BR_KEYTYPE_SIGN) == 0) {
+		return BR_ERR_WRONG_KEY_USAGE;
+	}
+	hash_id = (int)(alg >> 8);
+	if (hash_id == 8) {
+		hash_id = (int)(alg & 0xFF);
+		if (pk->key_type != BR_KEYTYPE_RSA || ctx->irsapss == 0) {
+			return BR_ERR_INVALID_ALGORITHM;
+		}
+	} else {
+		if ((alg & 0xFF) != 3 || pk->key_type != BR_KEYTYPE_EC
+			|| ctx->eng.iecdsa == 0
+			|| pk->key.ec.curve != hash_id + 19)
+		{
+			return BR_ERR_INVALID_ALGORITHM;
+		}
+	}
+	if (hash_id < br_sha256_ID || hash_id > br_sha512_ID) {
+		return BR_ERR_INVALID_ALGORITHM;
+	}
+	h = br_multihash_getimpl(&ctx->eng.mhash, hash_id);
+	if (h == NULL) {
+		return BR_ERR_INVALID_ALGORITHM;
+	}
+
+	/*
+	 * The signed contents are 64 spaces, then the label with its
+	 * terminating zero, then the transcript hash.
+	 */
+	memset(pad, 0x20, sizeof pad);
+	hc.vtable = h;
+	h->init(&hc.vtable);
+	h->update(&hc.vtable, pad, sizeof pad);
+	h->update(&hc.vtable, label, sizeof label);
+	h->update(&hc.vtable, ctx->eng.ecdhe_point,
+		br_digest_size(suite_hash(ctx)));
+	h->out(&hc.vtable, hv);
+	hlen = br_digest_size(h);
+
+	if (pk->key_type == BR_KEYTYPE_RSA) {
+		if (!ctx->irsapss(ctx->eng.pad, sig_len,
+			h, h, hv, hlen, &pk->key.rsa))
+		{
+			return BR_ERR_BAD_SIGNATURE;
+		}
+	} else {
+		if (!ctx->eng.iecdsa(ctx->eng.iec, hv, hlen, &pk->key.ec,
+			ctx->eng.pad, sig_len))
+		{
+			return BR_ERR_BAD_SIGNATURE;
+		}
+	}
+	return 0;
+}
+
+}
+
+\ =======================================================================
+
+\ Test whether a cipher suite is for TLS 1.3, and supported.
+cc: suite13? ( suite -- bool ) {
+	unsigned suite = T0_POP();
+	T0_PUSHi(-(br_ssl_engine_tls13_hash(ENG, suite) != NULL));
+}
+
+\ Test support for RSA/PSS signatures.
+cc: supports-rsapss? ( -- bool ) {
+	T0_PUSHi(-(CTX->irsapss != 0));
+}
+
+\ Make a new ephemeral key pair for the current group; the public key
+\ is written in the pad, and its length is returned.
+cc: make-key-share ( -- len ) {
+	size_t len = make_key_share(CTX);
+	if (len == 0) {
+		br_ssl_engine_fail(ENG, BR_ERR_INVALID_ALGORITHM);
+		T0_CO();
+	}
+	T0_PUSH(len);
+}
+
+\ Get the length of the public key for the current group.
+cc: key-share-length ( -- len ) {
+	size_t len;
+
+	ENG->iec->generator(ENG->ecdhe_curve, &len);
+	T0_PUSH(len);
+}
+
+\ Compute the shared secret with the server's key share, which is in the
+\ pad, and switch to the handshake traffic keys.
+cc: switch-handshake-keys ( len -- ) {
+	int err = switch_handshake_keys(CTX, T0_POP());
+	if (err != 0) {
+		br_ssl_engine_fail(ENG, err);
+		T0_CO();
+	}
+}
+
+\ Get the current transcript hash into ecdhe_point.
+cc: save-transcript ( -- ) {
+	transcript_hash(CTX, ENG->ecdhe_point);
+}
+
+\ Save the hash of the first ClientHello in the pad, with the two hash
+\ functions which a cipher suite may use.
+cc: save-hello-hash ( -- ) {
+	br_multihash_out(&ENG->mhash, br_sha256_ID, ENG->pad);
+	br_multihash_out(&ENG->mhash, br_sha384_ID, ENG->pad + 32);
+}
+
+\ The "random" value which marks a HelloRetryRequest.
+data: HRR-random
+hexb| CF21AD74E59A6111 BE1D8C021E65B891 |
+hexb| C2A211167ABB8C5E 079E09E2C8A8339C |
+
+\ Test whether the server random is equal to a value in the data block.
+cc: server-random= ( data-addr -- bool ) {
+	size_t addr = (size_t)T0_POP();
+	T0_PUSHi(-(memcmp(ENG->server_random, &t0_datablock[addr],
+		sizeof ENG->server_random) == 0));
+}
+
+\ Restart the transcript upon a HelloRetryRequest: the first ClientHello
+\ is replaced with a message which contains its hash. The part of the
+\ HelloRetryRequest which was read so far (up to and including the
+\ cipher suite) is then injected again. 'len' is the message length.
+cc: restart-transcript ( len -- ) {
+	uint32_t len = T0_POP();
+	unsigned char tmp[7];
+	size_t hlen;
+
+	hlen = br_digest_size(suite_hash(CTX));
+	br_multihash_init(&ENG->mhash);
+	br_enc32be(tmp, ((uint32_t)254 << 24) | (uint32_t)hlen);
+	br_multihash_update(&ENG->mhash, tmp, 4);
+	br_multihash_update(&ENG->mhash,
+		ENG->pad + (hlen == 32 ? 0 : 32), hlen);
+	br_enc32be(tmp, ((uint32_t)2 << 24) | len);
+	br_enc16be(tmp + 4, 0x0303);
+	br_multihash_update(&ENG->mhash, tmp, 6);
+	br_multihash_update(&ENG->mhash,
+		ENG->server_random, sizeof ENG->server_random);
+	tmp[0] = 0;
+	br_enc16be(tmp + 1, ENG->session.cipher_suite);
+	br_multihash_update(&ENG->mhash, tmp, 3);
+}
+
+\ Verify the signature (in the pad) of a CertificateVerify.
+cc: verify-CV-sig ( alg sig-len -- err ) {
+	size_t sig_len = T0_POP();
+	unsigned alg = T0_POP();
+	T0_PUSH(verify_CV_sig(CTX, alg, sig_len));
+}
+
+\ Compute the contents of a Finished message, over the current transcript,
+\ into the pad. The key is made from the current traffic secret of the
+\ sender. The length is returned.
+cc: compute-Finished13 ( from_client -- len ) {
+	int from_client = T0_POPi();
+	const br_hash_class *h;
+	br_hmac_key_context kc;
+	br_hmac_context hc;
+	unsigned char tmp[64];
+	size_t hlen;
+
+	h = suite_hash(CTX);
+	hlen = br_digest_size(h);
+	br_tls13_expand_label(h, from_client
+		? ENG->out.tls13.secret : ENG->in.tls13.secret,
+		"finished", NULL, 0, tmp, hlen);
+	br_hmac_key_init(&kc, h, tmp, hlen);
+	br_hmac_init(&hc, &kc, 0);
+	transcript_hash(CTX, tmp);
+	br_hmac_update(&hc, tmp, hlen);
+	br_hmac_out(&hc, ENG->pad);
+	T0_PUSH(hlen);
+}
+
+\ Derive the application traffic secrets from the transcript up to the
+\ server's Finished, and switch to application keys for incoming records.
+\ The client's secret is put in ecdhe_point.
+cc: switch-application-in ( -- ) {
+	const br_hash_class *h;
+	unsigned char hv[64], ts[64];
+	size_t hlen;
+
+	h = suite_hash(CTX);
+	hlen = transcript_hash(CTX, hv);
+	br_tls13_expand_label(h, ENG->session.master_secret,
+		"s ap traffic", hv, hlen, ts, hlen);
+	br_ssl_engine_switch_tls13_in(ENG, ts, 0);
+	br_tls13_expand_label(h, ENG->session.master_secret,
+		"c ap traffic", hv, hlen, ENG->ecdhe_point, hlen);
+	memset(ENG->session.master_secret, 0,
+		sizeof ENG->session.master_secret);
+}
+
+\ Switch to application keys for outgoing records.
+cc: switch-application-out ( -- ) {
+	br_ssl_engine_switch_tls13_out(ENG, ENG->ecdhe_point);
+	memset(ENG->ecdhe_point, 0, sizeof ENG->ecdhe_point);
+}
+
+\ Replace the incoming traffic secret with the next one.
+cc: update-key-in ( -- ) {
+	const br_hash_class *h = suite_hash(CTX);
+	unsigned char *secret = ENG->in.tls13.secret;
+	br_tls13_expand_label(h, secret, "traffic upd", NULL, 0,
+		secret, br_digest_size(h));
+	br_ssl_engine_switch_tls13_in(ENG, secret, 0);
+}
+
+\ Replace the outgoing traffic secret with the next one.
+cc: update-key-out ( -- ) {
+	const br_hash_class *h = suite_hash(CTX);
+	unsigned char *secret = ENG->out.tls13.secret;
+	br_tls13_expand_label(h, secret, "traffic upd", NULL, 0,
+		secret, br_digest_size(h));
+	br_ssl_engine_switch_tls13_out(ENG, secret);
+}
+
+\ =======================================================================
+
+\ Check that the current record contains nothing more: a key change must
+\ not happen within a record.
+: check-record-end ( -- )
+	more-incoming-bytes? if ERR_UNEXPECTED fail then ;
+
+\ Wait for a handshake message, and skip the ChangeCipherSpec records which
+\ come first: a server may send them for compatibility with middleboxes.
+\ Once encryption is active, the record decryption code does it.
+: skip-CCS ( -- )
+	begin
+		has-input? if
+			addr-record_type_in get8 20 <> if ret then
+			read8-native 1 <> more-incoming-bytes? or if
+				ERR_BAD_CCS fail
+			then
+		else
+			wait-co 0x04 and if ERR_UNEXPECTED fail then
+		then
+	again ;
+
+\ Select the group of the first key share: Curve25519 if supported,
+\ otherwise the supported curve with the lowest identifier.
+: select-group ( -- )
+	supported-curves
+	dup ifnot ERR_INVALID_ALGORITHM fail then
+	dup 0x20000000 and if
+		drop 29
+	else
+		0 begin dup2 >> 1 and 0= while 1+ repeat
+		swap drop
+	then
+	addr-ecdhe_curve set8 ;
+
+\ Length of SNI extension.
+: ext-sni-length ( -- len )
+	addr-server_name strlen dup if 9 + then ;
+
+\ Length of Maximum Fragment Length extension.
+: ext-frag-length ( -- len )
+	addr-log_max_frag_len get8 14 = if 0 else 5 then ;
+
+\ Write the signature algorithms for one family: SHA-256, SHA-384 and
+\ SHA-512, if supported. If 'psshi' is zero, then the hash function is in
+\ the high byte, and 'sign' in the low byte (ECDSA, and RSA PKCS#1 v1.5);
+\ otherwise, it is in the low byte. If 'emit' is zero, then nothing is
+\ written. Returned value is the total length.
+: sign-algos ( emit sign psshi -- len )
+	{ emit sign pss }
+	0 { len }
+	4 begin dup 6 <= while
+		supported-hash-functions drop over >> 1 and if
+			emit if
+				pss if 8 write8 dup write8
+				else dup write8 sign write8 then
+			then
+			len 2+ >len
+		then
+		1+
+	repeat
+	drop len ;
+
+\ Write all supported signature algorithms (if 'emit' is non-zero), and
+\ return the total length. The PKCS#1 v1.5 algorithms apply only to the
+\ signatures on certificates.
+: all-sign-algos ( emit -- len )
+	{ emit }
+	0
+	supports-ecdsa? if emit 3 0 sign-algos + then
+	supports-rsapss? if emit 0 -1 sign-algos + then
+	supports-rsa-sign? if emit 1 0 sign-algos + then ;
+
+\ Number of supported curves.
+: num-curves ( -- num )
+	supported-curves 0 { x }
+	begin dup while
+		dup 1 and x + >x
+		1 u>>
+	repeat
+	drop x ;
+
+\ Length of ALPN extension.
+cc: ext-ALPN-length ( -- len ) {
+	size_t u, len;
+
+	if (ENG->protocol_names_num == 0) {
+		T0_PUSH(0);
+		T0_RET();
+	}
+	len = 6;
+	for (u = 0; u < ENG->protocol_names_num; u ++) {
+		len += 1 + strlen(ENG->protocol_names[u]);
+	}
+	T0_PUSH(len);
+}
+
+\ Process the configured cipher suites: write those which are for TLS 1.3
+\ if 'emit' is non-zero, and return their number.
+: hello-suites ( emit -- num )
+	{ emit }
+	0 { num }
+	0 begin dup addr-suites_num get8 < while
+		dup 1 << addr-suites_buf + get16
+		dup suite13? if
+			emit if dup write16 then
+			num 1+ >num
+		then
+		drop 1+
+	repeat
+	drop num ;
+
+\ Write handshake message: ClientHello. The client random must have been
+\ generated. If 'cookie-len' is non-zero, then the pad contains a cookie
+\ to send back; it is written first, since the pad is also used for
+\ the other extensions.
+: write-ClientHello ( cookie-len -- )
+	{ cookie-len }
+	0 hello-suites { num-suites }
+	num-suites ifnot ERR_BAD_CIPHER_SUITE fail then
+	0 all-sign-algos { sign-len }
+	sign-len ifnot ERR_INVALID_ALGORITHM fail then
+	num-curves 1 << { curves-len }
+	key-share-length { share-len }
+
+	\ Total length of extensions: supported_versions (7), signature
+	\ algorithms, supported groups, key share, and the optional ones.
+	7 sign-len 6 + + curves-len 6 + + share-len 10 + +
+	cookie-len dup if 6 + then +
+	ext-sni-length + ext-frag-length + ext-ALPN-length +
+	{ ext-len }
+
+	\ Message type and length.
+	1 write8
+	num-suites 1 << 41 + ext-len + write24
+
+	\ Legacy version, random, and an empty legacy session ID.
+	0x0303 write16
+	addr-client_random 32 write-blob
+	0 write8
+
+	\ Cipher suites.
+	num-suites 1 << write16
+	-1 hello-suites drop
+
+	\ Compression methods (only "null" compression).
+	1 write8 0 write8
+
+	ext-len write16
+
+	cookie-len if
+		0x002C write16
+		cookie-len 2+ write16
+		addr-pad cookie-len write-blob-head16
+	then
+	ext-sni-length dup if
+		0x0000 write16                 \ extension type (0)
+		4 - dup write16                \ extension length
+		2- dup write16                 \ ServerNameList length
+		0 write8                       \ name type: host_name
+		3 - addr-server_name swap write-blob-head16
+	else
+		drop
+	then
+	ext-frag-length if
+		0x0001 write16                 \ extension type (1)
+		0x0001 write16                 \ extension length
+		addr-log_max_frag_len get8 8 - write8
+	then
+	0x000A write16                         \ supported groups
+	curves-len 2+ write16
+	curves-len write16
+	supported-curves 0
+	dup2 drop 0x20000000 and if 29 write16 then
+	begin dup 32 < while
+		dup2 >> 1 and over 29 <> and if dup write16 then
+		1+
+	repeat
+	2drop
+	0x000D write16                         \ signature algorithms
+	sign-len 2+ write16
+	sign-len write16
+	-1 all-sign-algos drop
+	0x002B write16                         \ supported versions
+	3 write16 2 write8 0x0304 write16
+	0x0033 write16                         \ key share
+	share-len 6 + write16
+	share-len 4 + write16
+	addr-ecdhe_curve get8 write16
+	make-key-share addr-pad swap write-blob-head16
+	ext-ALPN-length dup if
+		0x0010 write16                 \ extension type (16)
+		4 - dup write16                \ extension length
+		2- write16                     \ list length
+		addr-protocol_names_num get16 0
+		begin
+			dup2 > while
+			dup copy-protocol-name
+			dup write8 addr-pad swap write-blob
+			1+
+		repeat
+		2drop
+	else
+		drop
+	then ;
+
+\ =======================================================================
+
+\ Mark an extension as received; each type may appear only once.
+: once ( flag -- 0 )
+	ifnot ERR_EXTRA_EXTENSION fail then 0 ;
+
+\ Read a ServerHello or a HelloRetryRequest; 'hrr' is 0 in the first
+\ case, -1 in the second. After a ServerHello, handshake keys are active.
+\ After a HelloRetryRequest, the current group was updated, and the pad
+\ contains the cookie, if 'cookie-len' is not 0.
+\ 'retried' is non-zero if a HelloRetryRequest was already received.
+: read-ServerHello ( retried -- cookie-len hrr )
+	{ retried }
+	save-hello-hash
+
+	skip-CCS
+	read-handshake-header 2 = ifnot ERR_UNEXPECTED fail then
+	dup { msg-len }
+
+	\ With an older protocol version, this field has that version.
+	\ TLS 1.3 uses the value for TLS 1.2 here, and an extension.
+	read16 0x0303 = ifnot ERR_UNSUPPORTED_VERSION fail then
+	addr-server_random 32 read-blob
+	HRR-random server-random= { hrr }
+	hrr retried and if ERR_UNEXPECTED fail then
+
+	\ The session ID that we sent is empty; a non-empty one means
+	\ that this is an older version.
+	read8 if ERR_UNSUPPORTED_VERSION fail then
+
+	\ The cipher suite must be one that we sent. It cannot change
+	\ after a HelloRetryRequest.
+	read16 { suite }
+	suite scan-suite 0< if ERR_BAD_CIPHER_SUITE fail then
+	suite suite13? ifnot ERR_UNSUPPORTED_VERSION fail then
+	retried suite addr-cipher_suite get16 <> and if
+		ERR_BAD_CIPHER_SUITE fail
+	then
+	suite addr-cipher_suite set16
+	hrr if msg-len restart-transcript then
+
+	read8 if ERR_BAD_COMPRESSION fail then
+
+	-1 { ok-version }
+	-1 { ok-share }
+	hrr { ok-cookie }
+	0 { len }
+	dup ifnot ERR_UNSUPPORTED_VERSION fail then
+	read16 open-elt
+	begin dup while
+		read16
+		case
+			\ Supported versions.
+			0x002B of
+				ok-version once >ok-version
+				read16 2 = ifnot ERR_BAD_PARAM fail then
+				read16 0x0304 = ifnot
+					ERR_UNSUPPORTED_VERSION fail
+				then
+			endof
+
+			\ Key share. A HelloRetryRequest only names a
+			\ group, which must be another one than the one
+			\ that we used.
+			0x0033 of
+				ok-share once >ok-share
+				read16 open-elt
+				read16
+				hrr if
+					dup 32 >= if
+						ERR_INVALID_ALGORITHM fail
+					then
+					supported-curves over >> 1 and ifnot
+						ERR_INVALID_ALGORITHM fail
+					then
+					dup addr-ecdhe_curve get8 = if
+						ERR_INVALID_ALGORITHM fail
+					then
+					addr-ecdhe_curve set8
+				else
+					addr-ecdhe_curve get8 = ifnot
+						ERR_INVALID_ALGORITHM fail
+					then
+					read16 dup >len
+					dup 133 > if
+						ERR_INVALID_ALGORITHM fail
+					then
+					addr-pad swap read-blob
+				then
+				close-elt
+			endof
+
+			\ Cookie.
+			0x002C of
+				ok-cookie once >ok-cookie
+				read16 open-elt
+				read16 dup >len
+				dup ifnot ERR_BAD_PARAM fail then
+				dup 512 > if ERR_LIMIT_EXCEEDED fail then
+				addr-pad swap read-blob
+				close-elt
+			endof
+
+			ERR_EXTRA_EXTENSION fail
+		endcase
+	repeat
+	close-elt
+	close-elt
+	ok-version if ERR_UNSUPPORTED_VERSION fail then
+	0x0304 addr-version set16
+
+	hrr if
+		\ A HelloRetryRequest which changes nothing is an error.
+		ok-share ok-cookie and if ERR_UNEXPECTED fail then
+		len -1
+	else
+		ok-share if ERR_INVALID_ALGORITHM fail then
+		check-record-end
+		len switch-handshake-keys
+		0 0
+	then ;
+
+\ Read the ALPN extension from the server. It must contain a single name,
+\ and that name must match one of our names.
+: read-ALPN-from-server ( lim -- lim )
+	read16 open-elt
+	read16 open-elt
+	read8 addr-pad swap dup { len } read-blob
+	close-elt
+	close-elt
+	len test-protocol-name dup 0< if
+		3 flag? if ERR_UNEXPECTED fail then
+		drop
+	else
+		1+ addr-selected_protocol set16
+	then ;
+
+\ Read EncryptedExtensions.
+: read-EncryptedExtensions ( -- )
+	read-handshake-header 8 = ifnot ERR_UNEXPECTED fail then
+	ext-sni-length { ok-sni }
+	ext-frag-length { ok-frag }
+	ext-ALPN-length { ok-ALPN }
+	-1 { ok-curves }
+	read16 open-elt
+	begin dup while
+		read16
+		case
+			0x0000 of
+				ok-sni once >ok-sni
+				read16 if ERR_BAD_SNI fail then
+			endof
+			0x0001 of
+				ok-frag once >ok-frag
+				read16 1 = ifnot ERR_BAD_FRAGLEN fail then
+				read8 8 + addr-log_max_frag_len get8 = ifnot
+					ERR_BAD_FRAGLEN fail
+				then
+			endof
+			0x000A of
+				ok-curves once >ok-curves
+				read-ignore-16
+			endof
+			0x0010 of
+				ok-ALPN once >ok-ALPN
+				read-ALPN-from-server
+			endof
+			ERR_EXTRA_EXTENSION fail
+		endcase
+	repeat
+	close-elt
+	close-elt ;
+
+\ Read the server's certificate chain; the header was already read.
+: read-contents-Certificate ( lim -- )
+	\ The request context is empty for a server.
+	read8 if ERR_BAD_PARAM fail then
+	read24 open-elt
+	dup ifnot ERR_UNEXPECTED fail then
+	-1 x509-start-chain
+	begin dup while
+		read24 open-elt
+		dup x509-start-cert
+		begin dup while
+			dup 256 > if 256 else dup then { len }
+			addr-pad len read-blob
+			len x509-append
+		repeat
+		close-elt
+		x509-end-cert
+
+		\ Certificate extensions. We requested none.
+		read16 if ERR_EXTRA_EXTENSION fail then
+	repeat
+	close-elt
+	close-elt
+	x509-end-chain
+	dup if fail then drop ;
+
+\ Read CertificateVerify.
+: read-CertificateVerify ( -- )
+	save-transcript
+	read-handshake-header 15 = ifnot ERR_UNEXPECTED fail then
+	read16 { alg }
+	read16 { sig-len }
+	sig-len 512 > if ERR_LIMIT_EXCEEDED fail then
+	addr-pad sig-len read-blob
+	close-elt
+	alg sig-len verify-CV-sig
+	dup if fail then drop ;
+
+\ Read the server's Finished. The expected value is at the start of the
+\ pad, and the received one goes after it.
+: read-Finished13 ( -- )
+	0 compute-Finished13 { len }
+	read-handshake-header 20 = ifnot ERR_UNEXPECTED fail then
+	addr-pad 64 + len read-blob
+	close-elt
+	addr-pad dup 64 + len memcmp ifnot ERR_BAD_FINISHED fail then
+	check-record-end ;
+
+\ Read a CertificateRequest; the header was already read. All its contents
+\ are ignored: we have no certificate to send. During the handshake, the
+\ request context must be empty.
+: read-contents-CertificateRequest ( lim -- )
+	read8 if ERR_BAD_PARAM fail then
+	read-ignore-16
+	close-elt ;
+
+\ Perform the handshake.
+: do-handshake ( -- )
+	0 addr-application_data set8
+	multihash-init
+	select-group
+	addr-client_random 32 mkrand
+
+	22 addr-record_type_out set8
+	0 write-ClientHello
+	flush-record
+	0 read-ServerHello if
+		\ HelloRetryRequest: send another ClientHello, with the
+		\ same random value.
+		22 wait-rectype-out
+		0x0303 addr-version_out set16
+		write-ClientHello
+		flush-record
+		-1 read-ServerHello drop
+	then
+	drop
+
+	read-EncryptedExtensions
+	read-handshake-header { client-auth }
+	client-auth 13 = if
+		read-contents-CertificateRequest
+		read-handshake-header
+	else
+		client-auth
+	then
+	11 = ifnot ERR_UNEXPECTED fail then
+	read-contents-Certificate
+	read-CertificateVerify
+	read-Finished13
+	switch-application-in
+
+	22 wait-rectype-out
+	client-auth 13 = if
+		\ Empty Certificate message.
+		11 write8 4 write24 0 write8 0 write24
+	then
+	-1 compute-Finished13
+	20 write8 dup write24
+	addr-pad swap write-blob
+	flush-record
+	switch-application-out
+
+	1 addr-application_data set8
+	23 addr-record_type_out set8 ;
+
+\ Process a KeyUpdate; the header was already read. If the peer requests
+\ it, then our own key is updated too, after a KeyUpdate message.
+\ Application data still flows in the meantime: with a non-application
+\ output record type, we get control back as soon as the current record
+\ has been sent.
+: read-contents-KeyUpdate ( lim -- )
+	read8 { request }
+	close-elt
+	request 1 > if ERR_BAD_PARAM fail then
+	check-record-end
+	update-key-in
+	request if
+		flush-record
+		22 addr-record_type_out set8
+		begin can-output? not while wait-co drop repeat
+		24 write8 1 write24 0 write8
+		flush-record
+		update-key-out
+		23 addr-record_type_out set8
+	then ;
+
+\ Read a message received after the handshake.
+: read-post-handshake ( -- )
+	read-handshake-header-core
+	case
+		\ NewSessionTicket: ignored, since there is no support for
+		\ session resumption.
+		4 of dup skip-blob close-elt endof
+		24 of read-contents-KeyUpdate endof
+		ERR_UNEXPECTED fail
+	endcase ;
+
+\ Entry point.
+: main ( -- ! )
+	do-handshake
+	begin
+		\ A record may contain several messages, and messages may
+		\ also have been received while we were waiting for the output
+		\ buffer; so we wait only if there is no input data.
+		has-input? ifnot
+			wait-co 0x06 and if ERR_UNEXPECTED fail then
+		then
+		has-input? if read-post-handshake then
+	again
+	;

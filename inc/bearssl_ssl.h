@@ -86,6 +86,9 @@ extern "C" {
 /** \brief Protocol version: TLS 1.2. */
 #define BR_TLS12   0x0303
 
+/** \brief Protocol version: TLS 1.3 */
+#define BR_TLS13   0x0304
+
 /*
  * Error constants. They are used to report the reason why a context has
  * been marked as failed.
@@ -805,6 +808,67 @@ extern const br_sslrec_out_ccm_class br_sslrec_out_ccm_vtable;
 /* ===================================================================== */
 
 /**
+ * \brief Context structure for TLS 1.3 record protection.
+ *
+ * The same structure is used in both directions, and for all supported
+ * AEAD algorithms (AES/GCM and ChaCha20+Poly1305). It keeps the current
+ * traffic secret, from which the next one is derived upon a key update.
+ *
+ * Structure contents are opaque and shall not be accessed directly.
+ */
+typedef struct {
+	/** \brief Pointer to vtable. */
+	union {
+		const void *gen;
+		const br_sslrec_in_class *in;
+		const br_sslrec_out_class *out;
+	} vtable;
+#ifndef BR_DOXYGEN_IGNORE
+	uint64_t seq;
+	/*
+	 * For decryption, where to write the record type found in the
+	 * decrypted record.
+	 */
+	unsigned char *record_type;
+	/*
+	 * ChaCha20 implementation; NULL for AES/GCM.
+	 */
+	br_chacha20_run ichacha;
+	union {
+		struct {
+			br_poly1305_run ipoly;
+			unsigned char key[32];
+		} chapol;
+		struct {
+			union {
+				const br_block_ctr_class *vtable;
+				br_aes_gen_ctr_keys aes;
+			} bc;
+			br_ghash gh;
+			unsigned char h[16];
+		} gcm;
+	} u;
+	unsigned char iv[12];
+	unsigned char secret[48];
+	/*
+	 * Non-zero as long as a ChangeCipherSpec record may be received,
+	 * and must then be ignored (RFC 8446, section 5).
+	 */
+	unsigned char ignore_ccs;
+#endif
+} br_sslrec_tls13_context;
+
+/**
+ * \brief Static, constant vtable for TLS 1.3 record decryption.
+ */
+extern const br_sslrec_in_class br_sslrec_in_tls13_vtable;
+
+/**
+ * \brief Static, constant vtable for TLS 1.3 record encryption.
+ */
+extern const br_sslrec_out_class br_sslrec_out_tls13_vtable;
+
+/**
  * \brief Type for session parameters, to be saved for session resumption.
  */
 typedef struct {
@@ -918,6 +982,7 @@ typedef struct {
 		br_sslrec_gcm_context gcm;
 		br_sslrec_chapol_context chapol;
 		br_sslrec_ccm_context ccm;
+		br_sslrec_tls13_context tls13;
 	} in;
 	union {
 		const br_sslrec_out_class *vtable;
@@ -926,6 +991,7 @@ typedef struct {
 		br_sslrec_gcm_context gcm;
 		br_sslrec_chapol_context chapol;
 		br_sslrec_ccm_context ccm;
+		br_sslrec_tls13_context tls13;
 	} out;
 
 	/*
@@ -2654,6 +2720,7 @@ struct br_ssl_client_context_ {
 	 * Implementations.
 	 */
 	br_rsa_public irsapub;
+	br_rsa_pss_vrfy irsapss;
 #endif
 };
 
@@ -2843,6 +2910,66 @@ br_ssl_client_set_min_clienthello_len(br_ssl_client_context *cc, uint16_t len)
  */
 int br_ssl_client_reset(br_ssl_client_context *cc,
 	const char *server_name, int resume_session);
+
+/**
+ * \brief Prepare or reset a client context for a new TLS 1.3 connection.
+ *
+ * This function is the TLS 1.3 counterpart of `br_ssl_client_reset()`:
+ * the handshake it starts negotiates TLS 1.3 only, and fails with
+ * `BR_ERR_UNSUPPORTED_VERSION` if the server supports only older versions.
+ * The versions set with `br_ssl_engine_set_versions()` are ignored. Only the
+ * configured cipher suites which are for TLS 1.3 are sent to the server.
+ *
+ * The two handshakes are separate: an application which calls only one of
+ * the two reset functions does not link the code of the other.
+ *
+ * Session resumption, early data and client certificates are not supported;
+ * a server which requests a client certificate receives an empty one.
+ *
+ * \param cc            client context.
+ * \param server_name   target server name, or `NULL`.
+ * \return  1 on success, 0 on error.
+ */
+int br_ssl_client_reset_tls13(br_ssl_client_context *cc,
+	const char *server_name);
+
+/**
+ * \brief Set the RSA/PSS signature verification implementation.
+ *
+ * TLS 1.3 servers with an RSA key sign the handshake with RSA/PSS. If no
+ * implementation is set, then only servers with an EC key are supported.
+ *
+ * \param cc        client context.
+ * \param irsapss   RSA/PSS verification implementation (or `NULL`).
+ */
+static inline void
+br_ssl_client_set_rsapss(br_ssl_client_context *cc, br_rsa_pss_vrfy irsapss)
+{
+	cc->irsapss = irsapss;
+}
+
+/**
+ * \brief Set the "default" RSA/PSS signature verification implementation.
+ *
+ * \param cc   client context.
+ */
+void br_ssl_client_set_default_rsapss(br_ssl_client_context *cc);
+
+/**
+ * \brief Initialise a client context for TLS 1.3 with all algorithms.
+ *
+ * This is similar to `br_ssl_client_init_full()`, for a context to be used
+ * with `br_ssl_client_reset_tls13()`. All cipher suites, curves and
+ * signature algorithms implemented for TLS 1.3 are activated.
+ *
+ * \param cc                  client context to initialise.
+ * \param xc                  X.509 validation context to initialise.
+ * \param trust_anchors       trust anchors to use.
+ * \param trust_anchors_num   number of trust anchors.
+ */
+void br_ssl_client_init_full_tls13(br_ssl_client_context *cc,
+	br_x509_minimal_context *xc,
+	const br_x509_trust_anchor *trust_anchors, size_t trust_anchors_num);
 
 /**
  * \brief Forget any session in the context.
@@ -4249,6 +4376,11 @@ int br_sslio_close(br_sslio_context *cc);
 #define BR_TLS_ECDHE_ECDSA_WITH_AES_256_CCM          0xC0AD
 #define BR_TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8        0xC0AE
 #define BR_TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8        0xC0AF
+
+/* From RFC 8446 */
+#define BR_TLS13_AES_128_GCM_SHA256                        0x1301
+#define BR_TLS13_AES_256_GCM_SHA384                        0x1302
+#define BR_TLS13_CHACHA20_POLY1305_SHA256                  0x1303
 
 /* From RFC 7905 */
 #define BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256     0xCCA8
