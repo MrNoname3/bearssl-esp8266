@@ -134,10 +134,16 @@ static size_t
 transcript_hash(br_ssl_client_context *ctx, void *out)
 {
 	const br_hash_class *h;
+	int id;
 
+	/*
+	 * The descriptor is in flash, which allows only full word reads:
+	 * no access to a part of it, as the compiler would make for the
+	 * identifier.
+	 */
 	h = suite_hash(ctx);
-	return br_multihash_out(&ctx->eng.mhash,
-		(h->desc >> BR_HASHDESC_ID_OFF) & BR_HASHDESC_ID_MASK, out);
+	id = br_digest_size(h) == br_sha256_SIZE ? br_sha256_ID : br_sha384_ID;
+	return br_multihash_out(&ctx->eng.mhash, id, out);
 }
 
 /*
@@ -222,6 +228,56 @@ switch_handshake_keys(br_ssl_client_context *ctx, size_t point_len)
 	br_tls13_next_stage(h, secret, secret);
 	br_tls13_extract(h, secret, NULL, 0, ctx->eng.session.master_secret);
 	return 0;
+}
+
+/*
+ * Compute the contents of a Finished message, over the current transcript,
+ * into the pad. The key is made from the current traffic secret of the
+ * sender. Returned value is the length.
+ */
+static size_t
+compute_finished(br_ssl_client_context *ctx, int from_client)
+{
+	const br_hash_class *h;
+	br_hmac_key_context kc;
+	br_hmac_context hc;
+	unsigned char tmp[64];
+	size_t hlen;
+
+	h = suite_hash(ctx);
+	hlen = br_digest_size(h);
+	br_tls13_expand_label(h, from_client
+		? ctx->eng.out.tls13.secret : ctx->eng.in.tls13.secret,
+		PSTR("finished"), NULL, 0, tmp, hlen);
+	br_hmac_key_init(&kc, h, tmp, hlen);
+	br_hmac_init(&hc, &kc, 0);
+	transcript_hash(ctx, tmp);
+	br_hmac_update(&hc, tmp, hlen);
+	br_hmac_out(&hc, ctx->eng.pad);
+	return hlen;
+}
+
+/*
+ * Derive the application traffic secrets and the exporter master secret
+ * from the current transcript, and switch to application keys for incoming
+ * records.
+ */
+static void
+switch_application_in(br_ssl_client_context *ctx)
+{
+	const br_hash_class *h;
+	unsigned char hv[64], ts[64];
+	size_t hlen;
+
+	h = suite_hash(ctx);
+	hlen = transcript_hash(ctx, hv);
+	br_tls13_expand_label(h, ctx->eng.session.master_secret,
+		PSTR("s ap traffic"), hv, hlen, ts, hlen);
+	br_ssl_engine_switch_tls13_in(&ctx->eng, ts, 0);
+	br_tls13_expand_label(h, ctx->eng.session.master_secret,
+		PSTR("c ap traffic"), hv, hlen, ctx->eng.ecdhe_point, hlen);
+	br_tls13_expand_label(h, ctx->eng.session.master_secret,
+		PSTR("exp master"), hv, hlen, ctx->eng.session.master_secret, hlen);
 }
 
 /*
@@ -1064,23 +1120,7 @@ br_ssl_hs_client13_run(void *t0ctx)
 				/* compute-Finished13 */
 
 	int from_client = T0_POPi();
-	const br_hash_class *h;
-	br_hmac_key_context kc;
-	br_hmac_context hc;
-	unsigned char tmp[64];
-	size_t hlen;
-
-	h = suite_hash(CTX);
-	hlen = br_digest_size(h);
-	br_tls13_expand_label(h, from_client
-		? ENG->out.tls13.secret : ENG->in.tls13.secret,
-		PSTR("finished"), NULL, 0, tmp, hlen);
-	br_hmac_key_init(&kc, h, tmp, hlen);
-	br_hmac_init(&hc, &kc, 0);
-	transcript_hash(CTX, tmp);
-	br_hmac_update(&hc, tmp, hlen);
-	br_hmac_out(&hc, ENG->pad);
-	T0_PUSH(hlen);
+	T0_PUSH(compute_finished(CTX, from_client));
 
 				}
 				break;
@@ -1497,19 +1537,7 @@ br_ssl_hs_client13_run(void *t0ctx)
 			case 70: {
 				/* switch-application-in */
 
-	const br_hash_class *h;
-	unsigned char hv[64], ts[64];
-	size_t hlen;
-
-	h = suite_hash(CTX);
-	hlen = transcript_hash(CTX, hv);
-	br_tls13_expand_label(h, ENG->session.master_secret,
-		PSTR("s ap traffic"), hv, hlen, ts, hlen);
-	br_ssl_engine_switch_tls13_in(ENG, ts, 0);
-	br_tls13_expand_label(h, ENG->session.master_secret,
-		PSTR("c ap traffic"), hv, hlen, ENG->ecdhe_point, hlen);
-	br_tls13_expand_label(h, ENG->session.master_secret,
-		PSTR("exp master"), hv, hlen, ENG->session.master_secret, hlen);
+	switch_application_in(CTX);
 
 				}
 				break;
