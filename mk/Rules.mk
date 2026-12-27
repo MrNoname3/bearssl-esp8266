@@ -32,6 +32,8 @@ OBJ = $(OBJSETTINGS) \
  $(OBJDIR)$Pec_curve25519$O \
  $(OBJDIR)$Pec_default$O \
  $(OBJDIR)$Pec_keygen$O \
+ $(OBJDIR)$Pec_nist_m15$O \
+ $(OBJDIR)$Pec_nist_m31$O \
  $(OBJDIR)$Pec_p256_m15$O \
  $(OBJDIR)$Pec_p256_m31$O \
  $(OBJDIR)$Pec_p256_m62$O \
@@ -204,7 +206,10 @@ OBJ = $(OBJSETTINGS) \
  $(OBJDIR)$Pssl_ccert_single_rsa$O \
  $(OBJDIR)$Pssl_client$O \
  $(OBJDIR)$Pssl_client_default_rsapub$O \
+ $(OBJDIR)$Pssl_client_default_rsapss$O \
  $(OBJDIR)$Pssl_client_full$O \
+ $(OBJDIR)$Pssl_client_full_tls13$O \
+ $(OBJDIR)$Pssl_client_tls13$O \
  $(OBJDIR)$Pssl_engine$O \
  $(OBJDIR)$Pssl_engine_default_aescbc$O \
  $(OBJDIR)$Pssl_engine_default_aesccm$O \
@@ -216,6 +221,7 @@ OBJ = $(OBJSETTINGS) \
  $(OBJDIR)$Pssl_engine_default_rsavrfy$O \
  $(OBJDIR)$Pssl_hashes$O \
  $(OBJDIR)$Pssl_hs_client$O \
+ $(OBJDIR)$Pssl_hs_client13$O \
  $(OBJDIR)$Pssl_hs_server$O \
  $(OBJDIR)$Pssl_io$O \
  $(OBJDIR)$Pssl_keyexport$O \
@@ -224,6 +230,7 @@ OBJ = $(OBJSETTINGS) \
  $(OBJDIR)$Pssl_rec_ccm$O \
  $(OBJDIR)$Pssl_rec_chapol$O \
  $(OBJDIR)$Pssl_rec_gcm$O \
+ $(OBJDIR)$Pssl_rec_tls13$O \
  $(OBJDIR)$Pssl_scert_single_ec$O \
  $(OBJDIR)$Pssl_scert_single_rsa$O \
  $(OBJDIR)$Pssl_server$O \
@@ -236,6 +243,7 @@ OBJ = $(OBJSETTINGS) \
  $(OBJDIR)$Pssl_server_minr2g$O \
  $(OBJDIR)$Pssl_server_minu2g$O \
  $(OBJDIR)$Pssl_server_minv2g$O \
+ $(OBJDIR)$Pssl_tls13_kdf$O \
  $(OBJDIR)$Paes_big_cbcdec$O \
  $(OBJDIR)$Paes_big_cbcenc$O \
  $(OBJDIR)$Paes_big_ctr$O \
@@ -340,9 +348,10 @@ tests: $(TESTCRYPTO) $(TESTSPEED) $(TESTX509)
 
 T0: kT0
 
-kT0: $(T0COMP) src$Pssl$Pssl_hs_common.t0 src$Pssl$Pssl_hs_client.t0 src$Pssl$Pssl_hs_server.t0 src$Px509$Pasn1.t0 src$Px509$Pskey_decoder.t0 src$Px509$Px509_decoder.t0 src$Px509$Px509_minimal.t0
+kT0: $(T0COMP) src$Pssl$Pssl_hs_common.t0 src$Pssl$Pssl_hs_client.t0 src$Pssl$Pssl_hs_client13.t0 src$Pssl$Pssl_hs_server.t0 src$Px509$Pasn1.t0 src$Px509$Pskey_decoder.t0 src$Px509$Px509_decoder.t0 src$Px509$Px509_minimal.t0
 	$(RUNT0COMP) -o src$Pcodec$Ppemdec -r br_pem_decoder src$Pcodec$Ppemdec.t0
 	$(RUNT0COMP) -o src$Pssl$Pssl_hs_client -r br_ssl_hs_client src$Pssl$Pssl_hs_common.t0 src$Pssl$Pssl_hs_client.t0
+	$(RUNT0COMP) -o src$Pssl$Pssl_hs_client13 -r br_ssl_hs_client13 src$Pssl$Pssl_hs_common.t0 src$Pssl$Pssl_hs_client13.t0
 	$(RUNT0COMP) -o src$Pssl$Pssl_hs_server -r br_ssl_hs_server src$Pssl$Pssl_hs_common.t0 src$Pssl$Pssl_hs_server.t0
 	$(RUNT0COMP) -o src$Px509$Pskey_decoder -r br_skey_decoder src$Px509$Pasn1.t0 src$Px509$Pskey_decoder.t0
 	$(RUNT0COMP) -o src$Px509$Px509_decoder -r br_x509_decoder src$Px509$Pasn1.t0 src$Px509$Px509_decoder.t0
@@ -463,6 +472,12 @@ $(OBJDIR)$Pec_default$O: src$Pec$Pec_default.c $(HEADERSPRIV) $(OBJSETTINGS)
 
 $(OBJDIR)$Pec_keygen$O: src$Pec$Pec_keygen.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pec_keygen$O src$Pec$Pec_keygen.c
+
+$(OBJDIR)$Pec_nist_m15$O: src$Pec$Pec_nist_m15.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pec_nist_m15$O src$Pec$Pec_nist_m15.c
+
+$(OBJDIR)$Pec_nist_m31$O: src$Pec$Pec_nist_m31.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pec_nist_m31$O src$Pec$Pec_nist_m31.c
 
 $(OBJDIR)$Pec_p256_m15$O: src$Pec$Pec_p256_m15.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pec_p256_m15$O src$Pec$Pec_p256_m15.c
@@ -980,8 +995,17 @@ $(OBJDIR)$Pssl_client$O: src$Pssl$Pssl_client.c $(HEADERSPRIV) $(OBJSETTINGS)
 $(OBJDIR)$Pssl_client_default_rsapub$O: src$Pssl$Pssl_client_default_rsapub.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_client_default_rsapub$O src$Pssl$Pssl_client_default_rsapub.c
 
+$(OBJDIR)$Pssl_client_default_rsapss$O: src$Pssl$Pssl_client_default_rsapss.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_client_default_rsapss$O src$Pssl$Pssl_client_default_rsapss.c
+
 $(OBJDIR)$Pssl_client_full$O: src$Pssl$Pssl_client_full.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_client_full$O src$Pssl$Pssl_client_full.c
+
+$(OBJDIR)$Pssl_client_full_tls13$O: src$Pssl$Pssl_client_full_tls13.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_client_full_tls13$O src$Pssl$Pssl_client_full_tls13.c
+
+$(OBJDIR)$Pssl_client_tls13$O: src$Pssl$Pssl_client_tls13.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_client_tls13$O src$Pssl$Pssl_client_tls13.c
 
 $(OBJDIR)$Pssl_engine$O: src$Pssl$Pssl_engine.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_engine$O src$Pssl$Pssl_engine.c
@@ -1016,6 +1040,9 @@ $(OBJDIR)$Pssl_hashes$O: src$Pssl$Pssl_hashes.c $(HEADERSPRIV) $(OBJSETTINGS)
 $(OBJDIR)$Pssl_hs_client$O: src$Pssl$Pssl_hs_client.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_hs_client$O src$Pssl$Pssl_hs_client.c
 
+$(OBJDIR)$Pssl_hs_client13$O: src$Pssl$Pssl_hs_client13.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_hs_client13$O src$Pssl$Pssl_hs_client13.c
+
 $(OBJDIR)$Pssl_hs_server$O: src$Pssl$Pssl_hs_server.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_hs_server$O src$Pssl$Pssl_hs_server.c
 
@@ -1039,6 +1066,9 @@ $(OBJDIR)$Pssl_rec_chapol$O: src$Pssl$Pssl_rec_chapol.c $(HEADERSPRIV) $(OBJSETT
 
 $(OBJDIR)$Pssl_rec_gcm$O: src$Pssl$Pssl_rec_gcm.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_rec_gcm$O src$Pssl$Pssl_rec_gcm.c
+
+$(OBJDIR)$Pssl_rec_tls13$O: src$Pssl$Pssl_rec_tls13.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_rec_tls13$O src$Pssl$Pssl_rec_tls13.c
 
 $(OBJDIR)$Pssl_scert_single_ec$O: src$Pssl$Pssl_scert_single_ec.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_scert_single_ec$O src$Pssl$Pssl_scert_single_ec.c
@@ -1075,6 +1105,9 @@ $(OBJDIR)$Pssl_server_minu2g$O: src$Pssl$Pssl_server_minu2g.c $(HEADERSPRIV) $(O
 
 $(OBJDIR)$Pssl_server_minv2g$O: src$Pssl$Pssl_server_minv2g.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_server_minv2g$O src$Pssl$Pssl_server_minv2g.c
+
+$(OBJDIR)$Pssl_tls13_kdf$O: src$Pssl$Pssl_tls13_kdf.c $(HEADERSPRIV) $(OBJSETTINGS)
+	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Pssl_tls13_kdf$O src$Pssl$Pssl_tls13_kdf.c
 
 $(OBJDIR)$Paes_big_cbcdec$O: src$Psymcipher$Paes_big_cbcdec.c $(HEADERSPRIV) $(OBJSETTINGS)
 	$(CC) $(CFLAGS) $(INCFLAGS) $(CCOUT)$(OBJDIR)$Paes_big_cbcdec$O src$Psymcipher$Paes_big_cbcdec.c

@@ -614,6 +614,22 @@ extern const br_ec_impl br_ec_all_m15;
 extern const br_ec_impl br_ec_all_m31;
 
 /**
+ * \brief EC implementation "m15" for the NIST curves only.
+ *
+ * This is `br_ec_all_m15` without Curve25519: P-256 uses `br_ec_p256_m15`,
+ * P-384 and P-521 use `br_ec_prime_i15`. An application which uses it
+ * instead of `br_ec_all_m15` does not link the Curve25519 code.
+ */
+extern const br_ec_impl br_ec_nist_m15;
+
+/**
+ * \brief EC implementation "m31" for the NIST curves only.
+ *
+ * This is `br_ec_all_m31` without Curve25519 (see `br_ec_nist_m15`).
+ */
+extern const br_ec_impl br_ec_nist_m31;
+
+/**
  * \brief Get the "default" EC implementation for the current system.
  *
  * This returns a pointer to the preferred implementation on the

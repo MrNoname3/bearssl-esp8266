@@ -2322,6 +2322,51 @@ void br_ssl_engine_switch_gcm_out(br_ssl_engine_context *cc,
 	const br_block_ctr_class *bc_impl, size_t cipher_key_len);
 
 /*
+ * TLS 1.3 key schedule (RFC 8446, section 7.1). 'h' is the hash function of
+ * the cipher suite; all secrets have its output length.
+ *
+ * br_tls13_extract() is HKDF-Extract; if 'ikm' is NULL then a string of
+ * zeros is used. 'out' may be the same buffer as 'salt'.
+ *
+ * br_tls13_expand_label() is HKDF-Expand-Label. The output length must not
+ * exceed the hash output length. 'out' may be the same buffer as 'secret'.
+ *
+ * br_tls13_next_stage() makes the salt for the next HKDF-Extract, i.e.
+ * Derive-Secret() with label "derived" and no message.
+ */
+void br_tls13_extract(const br_hash_class *h, const void *salt,
+	const void *ikm, size_t ikm_len, void *out);
+void br_tls13_expand_label(const br_hash_class *h, const void *secret,
+	const char *label, const void *data, size_t data_len,
+	void *out, size_t out_len);
+void br_tls13_next_stage(const br_hash_class *h,
+	const void *secret, void *out);
+
+/*
+ * Get the hash function of a TLS 1.3 cipher suite, or NULL if the suite
+ * is not a TLS 1.3 suite, or is not supported by the engine.
+ */
+const br_hash_class *br_ssl_engine_tls13_hash(
+	br_ssl_engine_context *cc, unsigned suite);
+
+/*
+ * Switch to TLS 1.3 protection for incoming or outgoing records, with the
+ * negotiated cipher suite and the given traffic secret. 'secret' may be
+ * the one in the record context itself. 'ignore_ccs' is non-zero if
+ * ChangeCipherSpec records must be tolerated.
+ */
+void br_ssl_engine_switch_tls13_in(br_ssl_engine_context *cc,
+	const void *secret, int ignore_ccs);
+void br_ssl_engine_switch_tls13_out(br_ssl_engine_context *cc,
+	const void *secret);
+
+/*
+ * TLS 1.3 client handshake processor.
+ */
+void br_ssl_hs_client13_init_main(void *ctx);
+void br_ssl_hs_client13_run(void *ctx);
+
+/*
  * Switch to ChaCha20+Poly1305 decryption for incoming records.
  *    cc               the engine context
  *    is_client        non-zero for a client, zero for a server

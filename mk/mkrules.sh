@@ -81,6 +81,8 @@ coresrc=" \
 	src/ec/ec_curve25519.c \
 	src/ec/ec_default.c \
 	src/ec/ec_keygen.c \
+	src/ec/ec_nist_m15.c \
+	src/ec/ec_nist_m31.c \
 	src/ec/ec_p256_m15.c \
 	src/ec/ec_p256_m31.c \
 	src/ec/ec_p256_m62.c \
@@ -253,7 +255,10 @@ coresrc=" \
 	src/ssl/ssl_ccert_single_rsa.c \
 	src/ssl/ssl_client.c \
 	src/ssl/ssl_client_default_rsapub.c \
+	src/ssl/ssl_client_default_rsapss.c \
 	src/ssl/ssl_client_full.c \
+	src/ssl/ssl_client_full_tls13.c \
+	src/ssl/ssl_client_tls13.c \
 	src/ssl/ssl_engine.c \
 	src/ssl/ssl_engine_default_aescbc.c \
 	src/ssl/ssl_engine_default_aesccm.c \
@@ -265,6 +270,7 @@ coresrc=" \
 	src/ssl/ssl_engine_default_rsavrfy.c \
 	src/ssl/ssl_hashes.c \
 	src/ssl/ssl_hs_client.c \
+	src/ssl/ssl_hs_client13.c \
 	src/ssl/ssl_hs_server.c \
 	src/ssl/ssl_io.c \
 	src/ssl/ssl_keyexport.c \
@@ -273,6 +279,7 @@ coresrc=" \
 	src/ssl/ssl_rec_ccm.c \
 	src/ssl/ssl_rec_chapol.c \
 	src/ssl/ssl_rec_gcm.c \
+	src/ssl/ssl_rec_tls13.c \
 	src/ssl/ssl_scert_single_ec.c \
 	src/ssl/ssl_scert_single_rsa.c \
 	src/ssl/ssl_server.c \
@@ -285,6 +292,7 @@ coresrc=" \
 	src/ssl/ssl_server_minr2g.c \
 	src/ssl/ssl_server_minu2g.c \
 	src/ssl/ssl_server_minv2g.c \
+	src/ssl/ssl_tls13_kdf.c \
 	src/symcipher/aes_big_cbcdec.c \
 	src/symcipher/aes_big_cbcenc.c \
 	src/symcipher/aes_big_ctr.c \
@@ -511,9 +519,10 @@ tests: \$(TESTCRYPTO) \$(TESTSPEED) \$(TESTX509)
 
 T0: kT0
 
-kT0: \$(T0COMP) src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client.t0 src\$Pssl\$Pssl_hs_server.t0 src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0 src\$Px509\$Px509_decoder.t0 src\$Px509\$Px509_minimal.t0
+kT0: \$(T0COMP) src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client.t0 src\$Pssl\$Pssl_hs_client13.t0 src\$Pssl\$Pssl_hs_server.t0 src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0 src\$Px509\$Px509_decoder.t0 src\$Px509\$Px509_minimal.t0
 	\$(RUNT0COMP) -o src\$Pcodec\$Ppemdec -r br_pem_decoder src\$Pcodec\$Ppemdec.t0
 	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_client -r br_ssl_hs_client src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client.t0
+	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_client13 -r br_ssl_hs_client13 src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client13.t0
 	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_server -r br_ssl_hs_server src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_server.t0
 	\$(RUNT0COMP) -o src\$Px509\$Pskey_decoder -r br_skey_decoder src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0
 	\$(RUNT0COMP) -o src\$Px509\$Px509_decoder -r br_x509_decoder src\$Px509\$Pasn1.t0 src\$Px509\$Px509_decoder.t0

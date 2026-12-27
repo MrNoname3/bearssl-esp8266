@@ -58,6 +58,7 @@
 
 #define memcpy_P memcpy
 #define memcmp_P memcmp
+#define strlen_P strlen
 
 #endif // !ESP8266
 
