@@ -186,6 +186,7 @@ addr-eng: selected_protocol
 
 addr-session-field: session_id
 addr-session-field: session_id_len
+addr-session-field: extended_ms
 addr-session-field: version
 addr-session-field: cipher_suite
 addr-session-field: master_secret

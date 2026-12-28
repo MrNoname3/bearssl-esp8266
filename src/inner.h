@@ -2272,6 +2272,14 @@ void br_ssl_engine_compute_master(br_ssl_engine_context *cc,
 	int prf_id, const void *pms, size_t len);
 
 /*
+ * Similar to br_ssl_engine_compute_master(), for an extended master secret
+ * (RFC 7627). The handshake hash must include all messages up to and
+ * including the ClientKeyExchange.
+ */
+void br_ssl_engine_compute_extended_master(br_ssl_engine_context *cc,
+	int prf_id, const void *pms, size_t len);
+
+/*
  * Switch to CBC decryption for incoming records.
  *    cc               the engine context
  *    is_client        non-zero for a client, zero for a server

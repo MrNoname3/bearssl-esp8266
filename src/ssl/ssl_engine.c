@@ -1350,6 +1350,28 @@ br_ssl_engine_compute_master(br_ssl_engine_context *cc,
 		pms, pms_len, "master secret", 2, seed);
 }
 
+/* see inner.h */
+void
+br_ssl_engine_compute_extended_master(br_ssl_engine_context *cc,
+	int prf_id, const void *pms, size_t pms_len)
+{
+	br_tls_prf_impl iprf;
+	br_tls_prf_seed_chunk seed;
+	unsigned char hv[64];
+
+	seed.data = hv;
+	if (cc->session.version >= BR_TLS12) {
+		seed.len = br_multihash_out(&cc->mhash, prf_id, hv);
+	} else {
+		br_multihash_out(&cc->mhash, br_md5_ID, hv);
+		br_multihash_out(&cc->mhash, br_sha1_ID, hv + 16);
+		seed.len = 36;
+	}
+	iprf = br_ssl_engine_get_PRF(cc, prf_id);
+	iprf(cc->session.master_secret, sizeof cc->session.master_secret,
+		pms, pms_len, "extended master secret", 1, &seed);
+}
+
 /*
  * Compute key block.
  */

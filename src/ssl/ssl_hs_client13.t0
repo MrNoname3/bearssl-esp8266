@@ -618,9 +618,10 @@ cc: update-key-out ( -- ) {
 
 	\ Total length of extensions: supported_versions, signature
 	\ algorithms, supported groups, key share, and the optional ones.
-	\ For older versions, there are also two extensions with a fixed
-	\ length: secure renegotiation (5) and point formats (6).
-	versions-len 5 + tls12 11 and +
+	\ For older versions, there are also three extensions with a fixed
+	\ length: secure renegotiation (5), extended master secret (4) and
+	\ point formats (6).
+	versions-len 5 + tls12 15 and +
 	sign-len 6 + + curves-len 6 + + share-len 10 + +
 	cookie-len dup if 6 + then +
 	ext-sni-length + ext-frag-length + ext-ALPN-length +
@@ -689,6 +690,8 @@ cc: update-key-out ( -- ) {
 	tls12 if
 		0xFF01 write16                 \ secure renegotiation
 		1 write16 0 write8
+		0x0017 write16                 \ extended master secret
+		0 write16
 		0x000B write16                 \ point formats
 		2 write16
 		0x0100 write16                 \ value: 1 format: uncompressed

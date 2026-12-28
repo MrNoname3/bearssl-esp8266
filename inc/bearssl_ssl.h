@@ -876,6 +876,8 @@ typedef struct {
 	unsigned char session_id[32];
 	/** \brief Session ID length (in bytes, at most 32). */
 	unsigned char session_id_len;
+	/** \brief Non-zero if the master secret is an extended one (RFC 7627). */
+	unsigned char extended_ms;
 	/** \brief Protocol version. */
 	uint16_t version;
 	/** \brief Cipher suite. */

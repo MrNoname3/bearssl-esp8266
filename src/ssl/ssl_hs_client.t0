@@ -28,6 +28,17 @@
 preamble {
 
 /*
+ * Save the pre-master secret until the ClientKeyExchange is written; the
+ * server's public point is not needed any more.
+ */
+static void
+save_pms(br_ssl_client_context *ctx, const void *pms, size_t len)
+{
+	memcpy(ctx->eng.ecdhe_point, pms, len);
+	ctx->eng.ecdhe_point_len = len;
+}
+
+/*
  * Generate the pre-master secret for RSA key exchange, and encrypt it
  * with the server's public key. Returned value is either the encrypted
  * data length (in bytes), or -x on error, with 'x' being an error code.
@@ -37,7 +48,7 @@ preamble {
  * i.e. it is of type RSA and suitable for encryption).
  */
 static int
-make_pms_rsa(br_ssl_client_context *ctx, int prf_id)
+make_pms_rsa(br_ssl_client_context *ctx)
 {
 	const br_x509_class **xc;
 	const br_x509_pkey *pk;
@@ -79,7 +90,7 @@ make_pms_rsa(br_ssl_client_context *ctx, int prf_id)
 	br_enc16be(pms, ctx->eng.version_max < BR_TLS12
 		? ctx->eng.version_max : BR_TLS12);
 	br_hmac_drbg_generate(&ctx->eng.rng, pms + 2, 46);
-	br_ssl_engine_compute_master(&ctx->eng, prf_id, pms, 48);
+	save_pms(ctx, pms, 48);
 
 	/*
 	 * Apply PKCS#1 type 2 padding.
@@ -207,7 +218,7 @@ verify_SKE_sig(br_ssl_client_context *ctx,
  * (for static ECDH).
  */
 static int
-make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe, int prf_id)
+make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe)
 {
 	int curve;
 	unsigned char key[66], point[133];
@@ -266,7 +277,7 @@ make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe, int prf_id)
 	 * The pre-master secret is the X coordinate.
 	 */
 	xoff = ctx->eng.iec->xoff(curve, &xlen);
-	br_ssl_engine_compute_master(&ctx->eng, prf_id, point + xoff, xlen);
+	save_pms(ctx, point + xoff, xlen);
 
 	ctx->eng.iec->mulgen(point, key, olen, curve);
 	memcpy(ctx->eng.pad, point, glen);
@@ -284,7 +295,7 @@ make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe, int prf_id)
  * Returned value is 0 on success, -1 on error.
  */
 static int
-make_pms_static_ecdh(br_ssl_client_context *ctx, int prf_id)
+make_pms_static_ecdh(br_ssl_client_context *ctx)
 {
 	unsigned char point[133];
 	size_t point_len;
@@ -303,8 +314,7 @@ make_pms_static_ecdh(br_ssl_client_context *ctx, int prf_id)
 	{
 		return -1;
 	}
-	br_ssl_engine_compute_master(&ctx->eng,
-		prf_id, point, point_len);
+	save_pms(ctx, point, point_len);
 	return 0;
 }
 
@@ -406,6 +416,7 @@ cc: set-mfln-status ( val -- ) {
 	ext-signatures-length +
 	ext-supported-curves-length + ext-point-format-length +
 	ext-ALPN-length +
+	4 +                             \ extended master secret
 	>total-ext-length
 
 	\ ClientHello type
@@ -469,6 +480,8 @@ cc: set-mfln-status ( val -- ) {
 			ext-reneg-length 4 - dup write16 \ extension length
 			1- write-blob-head8              \ verify data
 		then
+		0x0017 write16                  \ extended master secret
+		0 write16                       \ extension length
 		ext-sni-length if
 			0x0000 write16          \ extension type (0)
 			addr-server_name
@@ -625,6 +638,8 @@ cc: DEBUG-BLOB ( addr len -- ) {
 
         0 set-mfln-status \ Clear the mfln-negotiated flag until we find MFLN OK
 
+	0 { extended-ms }
+
 	\ Parse extensions (if any). If there is no extension, then the
 	\ read limit (on the TOS) should be 0 at that point.
 	dup if
@@ -675,6 +690,16 @@ cc: DEBUG-BLOB ( addr len -- ) {
 					then
 					0 >ok-reneg
 					read-server-reneg
+				endof
+
+				\ Extended Master Secret; the extension
+				\ is empty.
+				0x0017 of
+					extended-ms if
+						ERR_EXTRA_EXTENSION fail
+					then
+					1 >extended-ms
+					read16 if ERR_BAD_HANDSHAKE fail then
 				endof
 
 				\ Signature Algorithms.
@@ -738,6 +763,14 @@ cc: DEBUG-BLOB ( addr len -- ) {
 		1 addr-reneg set8
 	then
 	close-elt
+
+	\ A session is resumed only with the kind of master secret it was
+	\ created with (RFC 7627, section 5.3).
+	extended-ms addr-extended_ms resume if
+		get8 = ifnot ERR_RESUME_MISMATCH fail then
+	else
+		set8
+	then
 	resume ;
 
 \ Parse incoming ServerHello. Returned value is true (-1) on session
@@ -963,10 +996,10 @@ cc: verify-SKE-sig ( hash use-rsa sig-len -- err ) {
 \ : write-empty-Certificate ( -- )
 \ 	11 write8 3 write24 0 write24 ;
 
-cc: do-rsa-encrypt ( prf_id -- nlen ) {
+cc: do-rsa-encrypt ( -- nlen ) {
 	int x;
 
-	x = make_pms_rsa(CTX, T0_POP());
+	x = make_pms_rsa(CTX);
 	if (x < 0) {
 		br_ssl_engine_fail(ENG, -x);
 		T0_CO();
@@ -975,12 +1008,11 @@ cc: do-rsa-encrypt ( prf_id -- nlen ) {
 	}
 }
 
-cc: do-ecdh ( echde prf_id -- ulen ) {
-	unsigned prf_id = T0_POP();
+cc: do-ecdh ( echde -- ulen ) {
 	unsigned ecdhe = T0_POP();
 	int x;
 
-	x = make_pms_ecdh(CTX, ecdhe, prf_id);
+	x = make_pms_ecdh(CTX, ecdhe);
 	if (x < 0) {
 		br_ssl_engine_fail(ENG, -x);
 		T0_CO();
@@ -989,13 +1021,27 @@ cc: do-ecdh ( echde prf_id -- ulen ) {
 	}
 }
 
-cc: do-static-ecdh ( prf-id -- ) {
-	unsigned prf_id = T0_POP();
-
-	if (make_pms_static_ecdh(CTX, prf_id) < 0) {
+cc: do-static-ecdh ( -- ) {
+	if (make_pms_static_ecdh(CTX) < 0) {
 		br_ssl_engine_fail(ENG, BR_ERR_INVALID_ALGORITHM);
 		T0_CO();
 	}
+}
+
+\ Compute the master secret from the saved pre-master secret. This is done
+\ after writing the ClientKeyExchange, which an extended master secret covers.
+cc: do-compute-master ( prf_id -- ) {
+	int prf_id = T0_POP();
+
+	if (ENG->session.extended_ms) {
+		br_ssl_engine_compute_extended_master(ENG, prf_id,
+			ENG->ecdhe_point, ENG->ecdhe_point_len);
+	} else {
+		br_ssl_engine_compute_master(ENG, prf_id,
+			ENG->ecdhe_point, ENG->ecdhe_point_len);
+	}
+	memset(ENG->ecdhe_point, 0, sizeof ENG->ecdhe_point);
+	ENG->ecdhe_point_len = 0;
 }
 
 cc: do-client-sign ( -- sig_len ) {
@@ -1014,16 +1060,17 @@ cc: do-client-sign ( -- sig_len ) {
 	16 write8
 	addr-cipher_suite get16
 	dup use-rsa-keyx? if
-		prf-id do-rsa-encrypt
+		drop do-rsa-encrypt
 		dup 2+ write24
 		dup write16
 		addr-pad swap write-blob
 	else
-		dup use-ecdhe? swap prf-id do-ecdh
+		use-ecdhe? do-ecdh
 		dup 1+ write24
 		dup write8
 		addr-pad swap write-blob
-	then ;
+	then
+	addr-cipher_suite get16 prf-id do-compute-master ;
 
 \ Write CertificateVerify. This is invoked only if a client certificate
 \ was requested and sent, and the authentication is not full static ECDH.
@@ -1099,7 +1146,8 @@ cc: do-client-sign ( -- sig_len ) {
 			addr-hash_id get8 0xFF = if
 				drop
 				16 write8 0 write24
-				addr-cipher_suite get16 prf-id do-static-ecdh
+				do-static-ecdh
+				addr-cipher_suite get16 prf-id do-compute-master
 			else
 				write-ClientKeyExchange
 				if write-CertificateVerify then
