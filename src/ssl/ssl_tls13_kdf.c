@@ -33,12 +33,12 @@ br_tls13_extract(const br_hash_class *h, const void *salt,
 	br_hmac_context hc;
 	unsigned char zero[64];
 
+	memset(zero, 0, sizeof zero);
 	if (ikm == NULL) {
 		ikm_len = br_digest_size(h);
-		memset(zero, 0, ikm_len);
 		ikm = zero;
 	}
-	br_hmac_key_init(&kc, h, salt, salt == NULL ? 0 : br_digest_size(h));
+	br_hmac_key_init(&kc, h, salt == NULL ? zero : salt, br_digest_size(h));
 	br_hmac_init(&hc, &kc, 0);
 	br_hmac_update(&hc, ikm, ikm_len);
 	br_hmac_out(&hc, out);
