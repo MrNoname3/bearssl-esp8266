@@ -1305,6 +1305,22 @@ br_ssl_engine_remove_flags(br_ssl_engine_context *cc, uint32_t flags)
 #define BR_OPT_FAIL_ON_ALPN_MISMATCH           ((uint32_t)1 << 3)
 
 /**
+ * \brief Behavioural flag: require secure renegotiation support.
+ *
+ * If a server does not support secure renegotiation
+ * ([RFC 5746](https://tools.ietf.org/html/rfc5746)), then an attacker may
+ * have made the first handshake with it, and use the one of the client as a
+ * renegotiation; the client cannot detect it. If this flag is set, then a
+ * client fails the handshake with such a server (`BR_ERR_BAD_SECRENEG`), as
+ * [RFC 9325](https://tools.ietf.org/html/rfc9325) requires. This applies to
+ * TLS 1.0 to 1.2; TLS 1.3 has no renegotiation.
+ *
+ * The default is to carry on, and to refuse any later renegotiation. This
+ * flag has no effect on a server.
+ */
+#define BR_OPT_REQUIRE_SECURE_RENEGOTIATION    ((uint32_t)1 << 4)
+
+/**
  * \brief Set the minimum and maximum supported protocol versions.
  *
  * The two provided versions MUST be supported by the implementation
