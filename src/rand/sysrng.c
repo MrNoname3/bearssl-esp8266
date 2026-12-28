@@ -192,17 +192,44 @@ seeder_win32(const br_prng_class **ctx)
 #if BR_USE_ESP8266_RAND
 extern uint32_t phy_get_rand(void);  // From the ESP8266 SDK
 
+static uint32_t
+esp8266_cycles(void)
+{
+#ifdef __XTENSA__
+	uint32_t c;
+
+	__asm__ __volatile__ ("rsr %0, ccount" : "=a" (c));
+	return c;
+#else
+	return 0;
+#endif
+}
+
+/*
+ * The hardware generator is not assumed to give full entropy in each word:
+ * many more words are read than the seed needs, along with the times at which
+ * they were read, and the PRNG update function condenses them. A part of the
+ * PRNG output is kept as an input for the next seeding, so that a seed also
+ * depends on all of the previous ones.
+ */
 static int
 seeder_esp8266(const br_prng_class **ctx)
 {
-	uint32_t tmp[32 / sizeof(uint32_t)];
+	static unsigned char pool[32];
+	uint32_t tmp[32];
 	size_t i;
+	int n;
 
-	for (i=0; i<sizeof(tmp)/sizeof(tmp[0]); i++) {
-		tmp[i] = phy_get_rand();
+	(*ctx)->update(ctx, pool, sizeof pool);
+	for (n = 0; n < 8; n ++) {
+		for (i = 0; i < (sizeof tmp) / sizeof tmp[0]; i += 2) {
+			tmp[i] = phy_get_rand();
+			tmp[i + 1] = esp8266_cycles();
+		}
+		(*ctx)->update(ctx, tmp, sizeof tmp);
 	}
-
-	(*ctx)->update(ctx, tmp, sizeof tmp);
+	(*ctx)->generate(ctx, pool, sizeof pool);
+	memset(tmp, 0, sizeof tmp);
 	return 1;
 }
 #endif
