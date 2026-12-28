@@ -77,21 +77,27 @@ transcript_hash(br_ssl_client_context *ctx, void *out)
 }
 
 /*
- * Make the ephemeral key pair for the current group. The private key is
- * kept in ecdhe_point; the public key is written in the pad. Returned
- * value is the public key length.
+ * Make the ephemeral key pair for the current group, unless there is one
+ * already (ecdhe_point_len is then not 0). The private key is kept in
+ * ecdhe_point; the public key is written in the pad. Returned value is the
+ * public key length.
  */
 static size_t
 make_key_share(br_ssl_client_context *ctx)
 {
 	br_ec_private_key sk;
 
-	if (br_ec_keygen(&ctx->eng.rng.vtable, ctx->eng.iec, &sk,
-		ctx->eng.ecdhe_point, ctx->eng.ecdhe_curve) == 0)
-	{
-		return 0;
+	if (ctx->eng.ecdhe_point_len == 0) {
+		if (br_ec_keygen(&ctx->eng.rng.vtable, ctx->eng.iec, &sk,
+			ctx->eng.ecdhe_point, ctx->eng.ecdhe_curve) == 0)
+		{
+			return 0;
+		}
+		ctx->eng.ecdhe_point_len = (unsigned char)sk.xlen;
 	}
-	ctx->eng.ecdhe_point_len = (unsigned char)sk.xlen;
+	sk.curve = ctx->eng.ecdhe_curve;
+	sk.x = ctx->eng.ecdhe_point;
+	sk.xlen = ctx->eng.ecdhe_point_len;
 	return br_ec_compute_pub(ctx->eng.iec, NULL, ctx->eng.pad, &sk);
 }
 
@@ -335,8 +341,9 @@ cc: suite13? ( suite -- bool ) {
 	T0_PUSHi(-(br_ssl_engine_tls13_hash(ENG, suite) != NULL));
 }
 
-\ Make a new ephemeral key pair for the current group; the public key
-\ is written in the pad, and its length is returned.
+\ Make an ephemeral key pair for the current group, or take the one which was
+\ already made for it; the public key is written in the pad, and its length
+\ is returned.
 cc: make-key-share ( -- len ) {
 	size_t len = make_key_share(CTX);
 	if (len == 0) {
@@ -519,6 +526,10 @@ cc: update-key-out ( -- ) {
 		then
 	again ;
 
+\ Set the group of the next key share, for which a new key pair is needed.
+: set-group ( curve -- )
+	addr-ecdhe_curve set8 0 addr-ecdhe_point_len set8 ;
+
 \ Select the group of the first key share: Curve25519 if supported,
 \ otherwise the supported curve with the lowest identifier.
 : select-group ( -- )
@@ -530,7 +541,7 @@ cc: update-key-out ( -- ) {
 		0 begin dup2 >> 1 and 0= while 1+ repeat
 		swap drop
 	then
-	addr-ecdhe_curve set8 ;
+	set-group ;
 
 \ Write the signature algorithms for one family: SHA-256, SHA-384 and
 \ SHA-512, if supported. If 'psshi' is zero, then the hash function is in
@@ -739,7 +750,7 @@ cc: update-key-out ( -- ) {
 	save-hello-hash
 
 	skip-CCS
-	read-handshake-header 2 = ifnot ERR_UNEXPECTED fail then
+	read-handshake-header-core 2 = ifnot ERR_UNEXPECTED fail then
 	dup { msg-len }
 
 	\ With an older protocol version, this field has that version.
@@ -809,7 +820,7 @@ cc: update-key-out ( -- ) {
 					dup addr-ecdhe_curve get8 = if
 						ERR_INVALID_ALGORITHM fail
 					then
-					addr-ecdhe_curve set8
+					set-group
 				else
 					addr-ecdhe_curve get8 = ifnot
 						ERR_INVALID_ALGORITHM fail
@@ -857,7 +868,7 @@ addr-eng: max_frag_len_negotiated
 
 \ Read EncryptedExtensions.
 : read-EncryptedExtensions ( -- )
-	read-handshake-header 8 = ifnot ERR_UNEXPECTED fail then
+	read-handshake-header-core 8 = ifnot ERR_UNEXPECTED fail then
 	ext-sni-length { ok-sni }
 	ext-frag-length { ok-frag }
 	ext-ALPN-length { ok-ALPN }
@@ -921,7 +932,7 @@ addr-eng: max_frag_len_negotiated
 \ Read CertificateVerify.
 : read-CertificateVerify ( -- )
 	save-transcript
-	read-handshake-header 15 = ifnot ERR_UNEXPECTED fail then
+	read-handshake-header-core 15 = ifnot ERR_UNEXPECTED fail then
 	read16 { alg }
 	read16 { sig-len }
 	sig-len 512 > if ERR_LIMIT_EXCEEDED fail then
@@ -934,7 +945,7 @@ addr-eng: max_frag_len_negotiated
 \ pad, and the received one goes after it.
 : read-Finished13 ( -- )
 	0 compute-Finished13 { len }
-	read-handshake-header 20 = ifnot ERR_UNEXPECTED fail then
+	read-handshake-header-core 20 = ifnot ERR_UNEXPECTED fail then
 	addr-pad 64 + len read-blob
 	close-elt
 	addr-pad dup 64 + len memcmp ifnot ERR_BAD_FINISHED fail then
@@ -1038,10 +1049,10 @@ addr-eng: max_frag_len_negotiated
 	drop
 
 	read-EncryptedExtensions
-	read-handshake-header { client-auth }
+	read-handshake-header-core { client-auth }
 	client-auth 13 = if
 		read-contents-CertificateRequest
-		read-handshake-header
+		read-handshake-header-core
 	else
 		client-auth
 	then
