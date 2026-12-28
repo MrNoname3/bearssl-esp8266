@@ -223,8 +223,8 @@ make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe)
 	int curve;
 	unsigned char key[66], point[133];
 	const unsigned char *order, *point_src;
-	size_t glen, olen, point_len, xoff, xlen;
-	unsigned char mask;
+	size_t glen, olen, point_len, xoff, xlen, u;
+	unsigned char mask, z;
 
 	if (ecdhe) {
 		curve = ctx->eng.ecdhe_curve;
@@ -274,9 +274,21 @@ make_pms_ecdh(br_ssl_client_context *ctx, unsigned ecdhe)
 	}
 
 	/*
-	 * The pre-master secret is the X coordinate.
+	 * An all-zero output must be rejected (RFC 8422, section 5.11);
+	 * it is possible only with Curve25519.
 	 */
 	xoff = ctx->eng.iec->xoff(curve, &xlen);
+	z = 0;
+	for (u = 0; u < xlen; u ++) {
+		z |= point[xoff + u];
+	}
+	if (z == 0) {
+		return -BR_ERR_INVALID_ALGORITHM;
+	}
+
+	/*
+	 * The pre-master secret is the X coordinate.
+	 */
 	save_pms(ctx, point + xoff, xlen);
 
 	ctx->eng.iec->mulgen(point, key, olen, curve);
