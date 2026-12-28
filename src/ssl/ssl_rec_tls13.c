@@ -131,12 +131,19 @@ tls13_decrypt(br_sslrec_tls13_context *cc,
 	}
 
 	/*
+	 * The length limit includes the padding (RFC 8446, section 5.4).
+	 */
+	if (len > 16384 + 1) {
+		return NULL;
+	}
+
+	/*
 	 * Remove the padding; the last non-zero byte is the record type.
 	 */
 	while (len > 0 && buf[len - 1] == 0) {
 		len --;
 	}
-	if (len == 0 || len > 16384 + 1) {
+	if (len == 0) {
 		return NULL;
 	}
 	len --;
