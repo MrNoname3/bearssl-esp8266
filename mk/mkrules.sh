@@ -352,6 +352,7 @@ coresrc=" \
 	src/x509/encode_ec_rawder.c \
 	src/x509/encode_rsa_pk8der.c \
 	src/x509/encode_rsa_rawder.c \
+	src/x509/pkey_decoder.c \
 	src/x509/skey_decoder.c \
 	src/x509/x509_decoder.c \
 	src/x509/x509_knownkey.c \
@@ -523,12 +524,13 @@ tests: \$(TESTCRYPTO) \$(TESTSPEED) \$(TESTX509)
 
 T0: kT0
 
-kT0: \$(T0COMP) src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client_common.t0 src\$Pssl\$Pssl_hs_client.t0 src\$Pssl\$Pssl_hs_client13.t0 src\$Pssl\$Pssl_hs_server.t0 src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0 src\$Px509\$Px509_decoder.t0 src\$Px509\$Px509_minimal.t0
+kT0: \$(T0COMP) src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client_common.t0 src\$Pssl\$Pssl_hs_client.t0 src\$Pssl\$Pssl_hs_client13.t0 src\$Pssl\$Pssl_hs_server.t0 src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0 src\$Px509\$Ppkey_decoder.t0 src\$Px509\$Px509_decoder.t0 src\$Px509\$Px509_minimal.t0
 	\$(RUNT0COMP) -o src\$Pcodec\$Ppemdec -r br_pem_decoder src\$Pcodec\$Ppemdec.t0
 	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_client -r br_ssl_hs_client -m main,main_server_hello src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client_common.t0 src\$Pssl\$Pssl_hs_client.t0
 	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_client13 -r br_ssl_hs_client13 -m main,main_any_version src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_client_common.t0 src\$Pssl\$Pssl_hs_client13.t0
 	\$(RUNT0COMP) -o src\$Pssl\$Pssl_hs_server -r br_ssl_hs_server src\$Pssl\$Pssl_hs_common.t0 src\$Pssl\$Pssl_hs_server.t0
 	\$(RUNT0COMP) -o src\$Px509\$Pskey_decoder -r br_skey_decoder src\$Px509\$Pasn1.t0 src\$Px509\$Pskey_decoder.t0
+	\$(RUNT0COMP) -o src\$Px509\$Ppkey_decoder -r br_pkey_decoder src\$Px509\$Pasn1.t0 src\$Px509\$Ppkey_decoder.t0
 	\$(RUNT0COMP) -o src\$Px509\$Px509_decoder -r br_x509_decoder src\$Px509\$Pasn1.t0 src\$Px509\$Px509_decoder.t0
 	\$(RUNT0COMP) -o src\$Px509\$Px509_minimal -r br_x509_minimal src\$Px509\$Pasn1.t0 src\$Px509\$Px509_minimal.t0
 
