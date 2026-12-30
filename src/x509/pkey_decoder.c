@@ -95,6 +95,9 @@ void
 br_pkey_decoder_push(br_pkey_decoder_context *ctx,
 	const void *data, size_t len)
 {
+	if (ctx->err != 0) {
+		return;
+	}
 	ctx->hbuf = data;
 	ctx->hlen = len;
 	br_pkey_decoder_run(&ctx->cpu);
