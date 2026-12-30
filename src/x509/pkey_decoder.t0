@@ -170,10 +170,8 @@ cc: print-out ( val -- ) {
 	\ There better no unused bits, we should be pow(2)
 	read8 if ERR_X509_UNSUPPORTED fail then
 
-        \ Read tag for the private key; should be OCTET STRING. Then use the
-        \ decode-EC-next function for the remainder of the key.
-        read-tag 0x04 check-tag-primitive
-
+	\ The rest of the Bit String is the point itself, starting with
+	\ its format byte (0x04, uncompressed).
 	curve decode-EC-next
 	;
  
