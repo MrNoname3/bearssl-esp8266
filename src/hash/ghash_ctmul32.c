@@ -24,6 +24,78 @@
 
 #include "inner.h"
 
+#if BR_LX106_MUL
+
+/*
+ * No multiplication: the bits of the operand are taken from last to first;
+ * the accumulator is divided by X, and H is added if the bit is set. The
+ * masks make the time the same for all values.
+ */
+
+/* see bearssl_hash.h */
+void
+br_ghash_ctmul32(void *y, const void *h, const void *data, size_t len)
+{
+	const unsigned char *buf;
+	uint32_t yw[4];
+	uint32_t h0, h1, h2, h3;
+	int i;
+
+	buf = data;
+	for (i = 0; i < 4; i ++) {
+		yw[i] = br_dec32be((const unsigned char *)y + (i << 2));
+	}
+	h0 = br_dec32be(h);
+	h1 = br_dec32be((const unsigned char *)h + 4);
+	h2 = br_dec32be((const unsigned char *)h + 8);
+	h3 = br_dec32be((const unsigned char *)h + 12);
+	while (len > 0) {
+		unsigned char tmp[16];
+		uint32_t z0, z1, z2, z3;
+
+		if (len >= 16) {
+			memcpy(tmp, buf, 16);
+			buf += 16;
+			len -= 16;
+		} else {
+			memcpy(tmp, buf, len);
+			memset(tmp + len, 0, (sizeof tmp) - len);
+			len = 0;
+		}
+		z0 = z1 = z2 = z3 = 0;
+		for (i = 3; i >= 0; i --) {
+			uint32_t w;
+			int j;
+
+			w = yw[i] ^ br_dec32be(tmp + (i << 2));
+			for (j = 0; j < 32; j ++) {
+				uint32_t m;
+
+				m = -(z3 & 1);
+				z3 = (z3 >> 1) | (z2 << 31);
+				z2 = (z2 >> 1) | (z1 << 31);
+				z1 = (z1 >> 1) | (z0 << 31);
+				z0 = (z0 >> 1) ^ (m & (uint32_t)0xE1000000);
+				m = -(w & 1);
+				w >>= 1;
+				z0 ^= m & h0;
+				z1 ^= m & h1;
+				z2 ^= m & h2;
+				z3 ^= m & h3;
+			}
+		}
+		yw[0] = z0;
+		yw[1] = z1;
+		yw[2] = z2;
+		yw[3] = z3;
+	}
+	for (i = 0; i < 4; i ++) {
+		br_enc32be((unsigned char *)y + (i << 2), yw[i]);
+	}
+}
+
+#else
+
 /*
  * This implementation uses 32-bit multiplications, and only the low
  * 32 bits for each multiplication result. This is meant primarily for
@@ -249,3 +321,5 @@ br_ghash_ctmul32(void *y, const void *h, const void *data, size_t len)
 	br_enc32be(yb + 8, yw[1]);
 	br_enc32be(yb + 12, yw[0]);
 }
+
+#endif

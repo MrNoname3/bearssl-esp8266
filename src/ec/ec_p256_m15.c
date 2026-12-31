@@ -149,18 +149,21 @@ mul20(uint32_t *d, const uint32_t *a, const uint32_t *b)
 	uint32_t cc;
 	int i;
 
-#define ZADD(dw, d_off, s1w, s1_off, s2w, s2_off)   do { \
+#define ZADDC(dw, d_off, s1w, s1_off, s2w, s2_off, c)   do { \
 		(dw)[5 * (d_off) + 0] = (s1w)[5 * (s1_off) + 0] \
-			+ (s2w)[5 * (s2_off) + 0]; \
+			+ (s2w)[5 * (s2_off) + 0] + (c); \
 		(dw)[5 * (d_off) + 1] = (s1w)[5 * (s1_off) + 1] \
-			+ (s2w)[5 * (s2_off) + 1]; \
+			+ (s2w)[5 * (s2_off) + 1] + (c); \
 		(dw)[5 * (d_off) + 2] = (s1w)[5 * (s1_off) + 2] \
-			+ (s2w)[5 * (s2_off) + 2]; \
+			+ (s2w)[5 * (s2_off) + 2] + (c); \
 		(dw)[5 * (d_off) + 3] = (s1w)[5 * (s1_off) + 3] \
-			+ (s2w)[5 * (s2_off) + 3]; \
+			+ (s2w)[5 * (s2_off) + 3] + (c); \
 		(dw)[5 * (d_off) + 4] = (s1w)[5 * (s1_off) + 4] \
-			+ (s2w)[5 * (s2_off) + 4]; \
+			+ (s2w)[5 * (s2_off) + 4] + (c); \
 	} while (0)
+
+#define ZADD(dw, d_off, s1w, s1_off, s2w, s2_off) \
+	ZADDC(dw, d_off, s1w, s1_off, s2w, s2_off, 0)
 
 #define ZADDT(dw, d_off, sw, s_off)   do { \
 		(dw)[5 * (d_off) + 0] += (sw)[5 * (s_off) + 0]; \
@@ -204,19 +207,52 @@ mul20(uint32_t *d, const uint32_t *a, const uint32_t *b)
 		(dw)[(d_off) + 9] = cprcc; \
 	} while (0)
 
-	memcpy(u, a, 20 * sizeof *a);
-	ZADD(u, 4, a, 0, a, 1);
-	ZADD(u, 5, a, 2, a, 3);
-	ZADD(u, 6, a, 0, a, 2);
-	ZADD(u, 7, a, 1, a, 3);
-	ZADD(u, 8, u, 6, u, 7);
+	/*
+	 * Products of two words, and a sum of such products. On the LX106,
+	 * whose multiplication time depends on the operands, bit 15 is set in
+	 * all words (see MUL15()). For a column of products u[]*v[], whose
+	 * indices are in the same range for both, what this adds is then
+	 * 32768 times the sum of u[]+v[]+32768 over that range: cs[] has
+	 * these sums for the ranges which start at the first word.
+	 */
+#if BR_LX106_MUL
+	uint32_t cs[5];
 
-	memcpy(v, b, 20 * sizeof *b);
-	ZADD(v, 4, b, 0, b, 1);
-	ZADD(v, 5, b, 2, b, 3);
-	ZADD(v, 6, b, 0, b, 2);
-	ZADD(v, 7, b, 1, b, 3);
-	ZADD(v, 8, v, 6, v, 7);
+#define BIT15          0x8000
+#define MUL5(x, y)     mul16_raw(x, y)
+#define S5(i, j)       (u[i] + v[j] - BIT15)
+#define SUM5(c, ...)   ((__VA_ARGS__) - ((c) << 15))
+#define CS5(i)   do { \
+		cs[0] = S5((i) + 0, (i) + 0); \
+		cs[1] = cs[0] + S5((i) + 1, (i) + 1); \
+		cs[2] = cs[1] + S5((i) + 2, (i) + 2); \
+		cs[3] = cs[2] + S5((i) + 3, (i) + 3); \
+		cs[4] = cs[3] + S5((i) + 4, (i) + 4); \
+	} while (0)
+#else
+#define BIT15          0
+#define MUL5           MUL15
+#define SUM5(c, ...)   (__VA_ARGS__)
+#define CS5(i)         do { } while (0)
+#endif
+
+	for (i = 0; i < 20; i ++) {
+		u[i] = a[i] + BIT15;
+	}
+	ZADDC(u, 4, a, 0, a, 1, BIT15);
+	ZADDC(u, 5, a, 2, a, 3, BIT15);
+	ZADDC(u, 6, a, 0, a, 2, BIT15);
+	ZADDC(u, 7, a, 1, a, 3, BIT15);
+	ZADDC(u, 8, u, 6, u, 7, -(uint32_t)BIT15);
+
+	for (i = 0; i < 20; i ++) {
+		v[i] = b[i] + BIT15;
+	}
+	ZADDC(v, 4, b, 0, b, 1, BIT15);
+	ZADDC(v, 5, b, 2, b, 3, BIT15);
+	ZADDC(v, 6, b, 0, b, 2, BIT15);
+	ZADDC(v, 7, b, 1, b, 3, BIT15);
+	ZADDC(v, 8, v, 6, v, 7, -(uint32_t)BIT15);
 
 	/*
 	 * Do the eight first 8x8 muls. Source words are at most 16382
@@ -224,31 +260,32 @@ mul20(uint32_t *d, const uint32_t *a, const uint32_t *b)
 	 * words.
 	 */
 	for (i = 0; i < 40; i += 5) {
-		w[(i << 1) + 0] = MUL15(u[i + 0], v[i + 0]);
-		w[(i << 1) + 1] = MUL15(u[i + 0], v[i + 1])
-			+ MUL15(u[i + 1], v[i + 0]);
-		w[(i << 1) + 2] = MUL15(u[i + 0], v[i + 2])
-			+ MUL15(u[i + 1], v[i + 1])
-			+ MUL15(u[i + 2], v[i + 0]);
-		w[(i << 1) + 3] = MUL15(u[i + 0], v[i + 3])
-			+ MUL15(u[i + 1], v[i + 2])
-			+ MUL15(u[i + 2], v[i + 1])
-			+ MUL15(u[i + 3], v[i + 0]);
-		w[(i << 1) + 4] = MUL15(u[i + 0], v[i + 4])
-			+ MUL15(u[i + 1], v[i + 3])
-			+ MUL15(u[i + 2], v[i + 2])
-			+ MUL15(u[i + 3], v[i + 1])
-			+ MUL15(u[i + 4], v[i + 0]);
-		w[(i << 1) + 5] = MUL15(u[i + 1], v[i + 4])
-			+ MUL15(u[i + 2], v[i + 3])
-			+ MUL15(u[i + 3], v[i + 2])
-			+ MUL15(u[i + 4], v[i + 1]);
-		w[(i << 1) + 6] = MUL15(u[i + 2], v[i + 4])
-			+ MUL15(u[i + 3], v[i + 3])
-			+ MUL15(u[i + 4], v[i + 2]);
-		w[(i << 1) + 7] = MUL15(u[i + 3], v[i + 4])
-			+ MUL15(u[i + 4], v[i + 3]);
-		w[(i << 1) + 8] = MUL15(u[i + 4], v[i + 4]);
+		CS5(i);
+		w[(i << 1) + 0] = SUM5(cs[0], MUL5(u[i + 0], v[i + 0]));
+		w[(i << 1) + 1] = SUM5(cs[1], MUL5(u[i + 0], v[i + 1])
+			+ MUL5(u[i + 1], v[i + 0]));
+		w[(i << 1) + 2] = SUM5(cs[2], MUL5(u[i + 0], v[i + 2])
+			+ MUL5(u[i + 1], v[i + 1])
+			+ MUL5(u[i + 2], v[i + 0]));
+		w[(i << 1) + 3] = SUM5(cs[3], MUL5(u[i + 0], v[i + 3])
+			+ MUL5(u[i + 1], v[i + 2])
+			+ MUL5(u[i + 2], v[i + 1])
+			+ MUL5(u[i + 3], v[i + 0]));
+		w[(i << 1) + 4] = SUM5(cs[4], MUL5(u[i + 0], v[i + 4])
+			+ MUL5(u[i + 1], v[i + 3])
+			+ MUL5(u[i + 2], v[i + 2])
+			+ MUL5(u[i + 3], v[i + 1])
+			+ MUL5(u[i + 4], v[i + 0]));
+		w[(i << 1) + 5] = SUM5(cs[4] - cs[0], MUL5(u[i + 1], v[i + 4])
+			+ MUL5(u[i + 2], v[i + 3])
+			+ MUL5(u[i + 3], v[i + 2])
+			+ MUL5(u[i + 4], v[i + 1]));
+		w[(i << 1) + 6] = SUM5(cs[4] - cs[1], MUL5(u[i + 2], v[i + 4])
+			+ MUL5(u[i + 3], v[i + 3])
+			+ MUL5(u[i + 4], v[i + 2]));
+		w[(i << 1) + 7] = SUM5(cs[4] - cs[2], MUL5(u[i + 3], v[i + 4])
+			+ MUL5(u[i + 4], v[i + 3]));
+		w[(i << 1) + 8] = SUM5(cs[4] - cs[3], MUL5(u[i + 4], v[i + 4]));
 		w[(i << 1) + 9] = 0;
 	}
 
@@ -264,35 +301,36 @@ mul20(uint32_t *d, const uint32_t *a, const uint32_t *b)
 	 * each, except possibly the last, which may use up to 17 bits
 	 * or so), then add the missing product.
 	 */
-	w[80 + 0] = MUL15(u[40 + 0], v[40 + 0]);
-	w[80 + 1] = MUL15(u[40 + 0], v[40 + 1])
-		+ MUL15(u[40 + 1], v[40 + 0]);
-	w[80 + 2] = MUL15(u[40 + 0], v[40 + 2])
-		+ MUL15(u[40 + 1], v[40 + 1])
-		+ MUL15(u[40 + 2], v[40 + 0]);
-	w[80 + 3] = MUL15(u[40 + 0], v[40 + 3])
-		+ MUL15(u[40 + 1], v[40 + 2])
-		+ MUL15(u[40 + 2], v[40 + 1])
-		+ MUL15(u[40 + 3], v[40 + 0]);
-	w[80 + 4] = MUL15(u[40 + 0], v[40 + 4])
-		+ MUL15(u[40 + 1], v[40 + 3])
-		+ MUL15(u[40 + 2], v[40 + 2])
-		+ MUL15(u[40 + 3], v[40 + 1]);
-		/* + MUL15(u[40 + 4], v[40 + 0]) */
-	w[80 + 5] = MUL15(u[40 + 1], v[40 + 4])
-		+ MUL15(u[40 + 2], v[40 + 3])
-		+ MUL15(u[40 + 3], v[40 + 2])
-		+ MUL15(u[40 + 4], v[40 + 1]);
-	w[80 + 6] = MUL15(u[40 + 2], v[40 + 4])
-		+ MUL15(u[40 + 3], v[40 + 3])
-		+ MUL15(u[40 + 4], v[40 + 2]);
-	w[80 + 7] = MUL15(u[40 + 3], v[40 + 4])
-		+ MUL15(u[40 + 4], v[40 + 3]);
-	w[80 + 8] = MUL15(u[40 + 4], v[40 + 4]);
+	CS5(40);
+	w[80 + 0] = SUM5(cs[0], MUL5(u[40 + 0], v[40 + 0]));
+	w[80 + 1] = SUM5(cs[1], MUL5(u[40 + 0], v[40 + 1])
+		+ MUL5(u[40 + 1], v[40 + 0]));
+	w[80 + 2] = SUM5(cs[2], MUL5(u[40 + 0], v[40 + 2])
+		+ MUL5(u[40 + 1], v[40 + 1])
+		+ MUL5(u[40 + 2], v[40 + 0]));
+	w[80 + 3] = SUM5(cs[3], MUL5(u[40 + 0], v[40 + 3])
+		+ MUL5(u[40 + 1], v[40 + 2])
+		+ MUL5(u[40 + 2], v[40 + 1])
+		+ MUL5(u[40 + 3], v[40 + 0]));
+	w[80 + 4] = SUM5(cs[4] - S5(44, 40), MUL5(u[40 + 0], v[40 + 4])
+		+ MUL5(u[40 + 1], v[40 + 3])
+		+ MUL5(u[40 + 2], v[40 + 2])
+		+ MUL5(u[40 + 3], v[40 + 1]));
+		/* + MUL5(u[40 + 4], v[40 + 0]) */
+	w[80 + 5] = SUM5(cs[4] - cs[0], MUL5(u[40 + 1], v[40 + 4])
+		+ MUL5(u[40 + 2], v[40 + 3])
+		+ MUL5(u[40 + 3], v[40 + 2])
+		+ MUL5(u[40 + 4], v[40 + 1]));
+	w[80 + 6] = SUM5(cs[4] - cs[1], MUL5(u[40 + 2], v[40 + 4])
+		+ MUL5(u[40 + 3], v[40 + 3])
+		+ MUL5(u[40 + 4], v[40 + 2]));
+	w[80 + 7] = SUM5(cs[4] - cs[2], MUL5(u[40 + 3], v[40 + 4])
+		+ MUL5(u[40 + 4], v[40 + 3]));
+	w[80 + 8] = SUM5(cs[4] - cs[3], MUL5(u[40 + 4], v[40 + 4]));
 
 	CPR(w, 80);
 
-	w[80 + 4] += MUL15(u[40 + 4], v[40 + 0]);
+	w[80 + 4] += MUL15(u[40 + 4] & 0x7FFF, v[40 + 0] & 0x7FFF);
 
 	/*
 	 * The products on 14-bit words in slots 6 and 7 yield values
@@ -343,6 +381,12 @@ mul20(uint32_t *d, const uint32_t *a, const uint32_t *b)
 	cc = norm13(d, w, 40);
 	d[39] += (cc << 13);
 
+#undef BIT15
+#undef MUL5
+#undef S5
+#undef SUM5
+#undef CS5
+#undef ZADDC
 #undef ZADD
 #undef ZADDT
 #undef ZSUB2F

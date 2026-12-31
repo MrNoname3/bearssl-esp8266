@@ -179,6 +179,13 @@ static const br_config_option config[] = {
 	 0
 #endif
 	},
+	{ "BR_LX106_MUL",
+#if BR_LX106_MUL
+	 1
+#else
+	 0
+#endif
+	},
 	{ "BR_MAX_EC_SIZE", BR_MAX_EC_SIZE },
 	{ "BR_MAX_RSA_SIZE", BR_MAX_RSA_SIZE },
 	{ "BR_MAX_RSA_FACTOR", BR_MAX_RSA_FACTOR },

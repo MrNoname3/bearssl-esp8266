@@ -89,6 +89,15 @@
  */
 
 /*
+ * When BR_LX106_MUL is enabled, MUL15() and GHASH use code which takes the
+ * same time for all values on the LX106 core of the ESP8266, where the time
+ * of a multiplication depends on its operands: MUL15() is written for that
+ * core's opcode, and br_ghash_ctmul32() does no multiplication.
+ *
+#define BR_LX106_MUL   1
+ */
+
+/*
  * When BR_NO_ARITH_SHIFT is enabled, arithmetic right shifts (with sign
  * extension) are performed with a sequence of operations which is bigger
  * and slower than a simple right shift on a signed value. This avoids

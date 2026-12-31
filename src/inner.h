@@ -1019,7 +1019,41 @@ MUL31_lo(uint32_t x, uint32_t y)
  * operation constant-time on some platforms, where the basic 32-bit
  * multiplication is not constant-time.
  */
-#if BR_CT_MUL15
+#if BR_LX106_MUL
+/*
+ * The LX106 core (ESP8266) spends one more cycle on each upper byte of
+ * the second operand which is not zero, and none if the first operand is
+ * zero. Here neither the first operand nor the upper byte of the second
+ * one is ever zero, so that each product takes the same time. 'x' must
+ * fit on 15 bits, 'y' must not be more than 0xFFFE; otherwise only the low
+ * 15 bits of the result are right.
+ */
+static inline uint32_t
+mul16_raw(uint32_t x, uint32_t y)
+{
+	uint32_t z;
+
+	__asm__ ("mul16u\t%0, %1, %2" : "=a" (z) : "a" (x), "a" (y));
+	return z;
+}
+
+static inline uint32_t
+MUL15(uint32_t x, uint32_t y)
+{
+	y ++;
+	return mul16_raw(y, x | (uint32_t)0x8000) - x - (y << 15);
+}
+
+/*
+ * MUL15(x, y) + MUL15(f, m), with 'x' and 'f' given with their bit 15 set.
+ * The time depends on whether 'm' is zero: it must be a public value.
+ */
+static inline uint32_t
+MUL15_PAIR(uint32_t x, uint32_t y, uint32_t f, uint32_t m)
+{
+	return mul16_raw(y + 1, x) + mul16_raw(m, f) - x - ((y + m) << 15);
+}
+#elif BR_CT_MUL15
 #define MUL15(x, y)   (((uint32_t)(x) | (uint32_t)0x80000000) \
                        * ((uint32_t)(y) | (uint32_t)0x80000000) \
 		       & (uint32_t)0x7FFFFFFF)

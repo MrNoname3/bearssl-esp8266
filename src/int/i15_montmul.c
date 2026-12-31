@@ -24,6 +24,15 @@
 
 #include "inner.h"
 
+/*
+ * xu*y + f*m, for one word of 'y' and of the modulus.
+ */
+#if BR_LX106_MUL
+#define MUL_XF(y, m)   MUL15_PAIR(xu, y, f, m)
+#else
+#define MUL_XF(y, m)   (MUL15(xu, y) + MUL15(f, m))
+#endif
+
 /* see inner.h */
 void
 br_i15_montymul(uint16_t *d, const uint16_t *x, const uint16_t *y,
@@ -42,6 +51,10 @@ br_i15_montymul(uint16_t *d, const uint16_t *x, const uint16_t *y,
 		xu = pgm_read_word(&x[u + 1]);
 		f = MUL15((d[1] + MUL15(pgm_read_word(&x[u + 1]), pgm_read_word(&y[1]))) & 0x7FFF, m0i)
 			& 0x7FFF;
+#if BR_LX106_MUL
+		xu |= 0x8000;
+		f |= 0x8000;
+#endif
 #if BR_ARMEL_CORTEXM_GCC
 		if (len4 != 0) {
 			uint16_t *limit;
@@ -156,7 +169,7 @@ loop%=:                                                            \n\
 
 				y1 = ty >> 16;		// v+1, get upper 16 bits current 32 bits
 				m1 = tm >> 16;
-				z = d[v + 1] + MUL15(xu, y1) + MUL15(f, m1) + r;
+				z = d[v + 1] + MUL_XF(y1, m1) + r;
 				r = z >> 15;
 				d[v + 0] = z & 0x7FFF;
 				//
@@ -164,13 +177,13 @@ loop%=:                                                            \n\
 				y2 = ty;											// get lower 16 bits
 				tm = *(uint32_t*)(pm = pm + 2);
 				m2 = tm;
-				z = d[v + 2] + MUL15(xu, y2) + MUL15(f, m2) + r;
+				z = d[v + 2] + MUL_XF(y2, m2) + r;
 				r = z >> 15;
 				d[v + 1] = z & 0x7FFF;
 				//
 				y3 = ty >> 16;
 				m3 = tm >> 16;
-				z = d[v + 3] + MUL15(xu, y3) + MUL15(f, m3) + r;
+				z = d[v + 3] + MUL_XF(y3, m3) + r;
 				r = z >> 15;
 				d[v + 2] = z & 0x7FFF;
 				//
@@ -178,7 +191,7 @@ loop%=:                                                            \n\
 				y4 = ty;											// get lower 16 bits
 				tm = *(uint32_t*)(pm = pm + 2);
 				m4 = tm;
-				z = d[v + 4] + MUL15(xu, y4) + MUL15(f, m4) + r;
+				z = d[v + 4] + MUL_XF(y4, m4) + r;
 				r = z >> 15;
 				d[v + 3] = z & 0x7FFF;
 			}
@@ -193,28 +206,28 @@ loop%=:                                                            \n\
 				y1 = ty >> 16;		// +1
 				tm = *(uint32_t*)(pm = pm + 2);
 				m1 = tm;
-				z = d[v + 1] + MUL15(xu, y1) + MUL15(f, m1) + r;
+				z = d[v + 1] + MUL_XF(y1, m1) + r;
 				r = z >> 15;
 				d[v + 0] = z & 0x7FFF;
 				//
 				ty = *(uint32_t*)(py = py + 2);		// next 32 bits
 				y2 = ty;
 				m2 = tm >> 16;
-				z = d[v + 2] + MUL15(xu, y2) + MUL15(f, m2) + r;
+				z = d[v + 2] + MUL_XF(y2, m2) + r;
 				r = z >> 15;
 				d[v + 1] = z & 0x7FFF;
 				//
 				y3 = ty >> 16;
 				tm = *(uint32_t*)(pm = pm + 2);
 				m3 = tm;
-				z = d[v + 3] + MUL15(xu, y3) + MUL15(f, m3) + r;
+				z = d[v + 3] + MUL_XF(y3, m3) + r;
 				r = z >> 15;
 				d[v + 2] = z & 0x7FFF;
 				//
 				ty = *(uint32_t*)(py = py + 2);		// next 32 bits
 				y4 = ty;
 				m4 = tm >> 16;
-				z = d[v + 4] + MUL15(xu, y4) + MUL15(f, m4) + r;
+				z = d[v + 4] + MUL_XF(y4, m4) + r;
 				r = z >> 15;
 				d[v + 3] = z & 0x7FFF;
 			}
@@ -230,28 +243,28 @@ loop%=:                                                            \n\
 				ty = *(uint32_t*)(py = py + 2);		// next 32 bits
 				y1 = ty;
 				m1 = tm >> 16;
-				z = d[v + 1] + MUL15(xu, y1) + MUL15(f, m1) + r;
+				z = d[v + 1] + MUL_XF(y1, m1) + r;
 				r = z >> 15;
 				d[v + 0] = z & 0x7FFF;
 				//
 				y2 = ty >> 16;
 				tm = *(uint32_t*)(pm = pm + 2);
 				m2 = tm;
-				z = d[v + 2] + MUL15(xu, y2) + MUL15(f, m2) + r;
+				z = d[v + 2] + MUL_XF(y2, m2) + r;
 				r = z >> 15;
 				d[v + 1] = z & 0x7FFF;
 				//
 				ty = *(uint32_t*)(py = py + 2);		// next 32 bits
 				y3 = ty;
 				m3 = tm >> 16;
-				z = d[v + 3] + MUL15(xu, y3) + MUL15(f, m3) + r;
+				z = d[v + 3] + MUL_XF(y3, m3) + r;
 				r = z >> 15;
 				d[v + 2] = z & 0x7FFF;
 				//
 				y4 = ty >> 16;
 				tm = *(uint32_t*)(pm = pm + 2);
 				m4 = tm;
-				z = d[v + 4] + MUL15(xu, y4) + MUL15(f, m4) + r;
+				z = d[v + 4] + MUL_XF(y4, m4) + r;
 				r = z >> 15;
 				d[v + 3] = z & 0x7FFF;
 			}
@@ -268,13 +281,13 @@ loop%=:                                                            \n\
 				y1 = ty;		// +1
 				tm = *(uint32_t*)(pm = pm + 2);
 				m1 = tm;
-				z = d[v + 1] + MUL15(xu, y1) + MUL15(f, m1) + r;
+				z = d[v + 1] + MUL_XF(y1, m1) + r;
 				r = z >> 15;
 				d[v + 0] = z & 0x7FFF;
 				//
 				y2 = ty >> 16;
 				m2 = tm >> 16;
-				z = d[v + 2] + MUL15(xu, y2) + MUL15(f, m2) + r;
+				z = d[v + 2] + MUL_XF(y2, m2) + r;
 				r = z >> 15;
 				d[v + 1] = z & 0x7FFF;
 				//
@@ -282,13 +295,13 @@ loop%=:                                                            \n\
 				y3 = ty;
 				tm = *(uint32_t*)(pm = pm + 2);
 				m3 = tm;
-				z = d[v + 3] + MUL15(xu, y3) + MUL15(f, m3) + r;
+				z = d[v + 3] + MUL_XF(y3, m3) + r;
 				r = z >> 15;
 				d[v + 2] = z & 0x7FFF;
 				//
 				y4 = ty >> 16;
 				m4 = tm >> 16;
-				z = d[v + 4] + MUL15(xu, y4) + MUL15(f, m4) + r;
+				z = d[v + 4] + MUL_XF(y4, m4) + r;
 				r = z >> 15;
 				d[v + 3] = z & 0x7FFF;
 			}
@@ -297,8 +310,8 @@ loop%=:                                                            \n\
 		for (; v < len; v ++) {
 			uint32_t z;
 
-			z = d[v + 1] + MUL15(xu, pgm_read_word(&y[v + 1]))
-				+ MUL15(f, pgm_read_word(&m[v + 1])) + r;
+			z = d[v + 1] + MUL_XF(pgm_read_word(&y[v + 1]),
+				pgm_read_word(&m[v + 1])) + r;
 			r = z >> 15;
 			d[v + 0] = z & 0x7FFF;
 		}

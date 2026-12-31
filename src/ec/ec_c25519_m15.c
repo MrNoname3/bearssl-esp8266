@@ -24,6 +24,18 @@
 
 #include "inner.h"
 
+/*
+ * Products with the constants of the curve. The LX106 version of MUL15()
+ * takes only 15 bits for its first operand and 16 for the second one.
+ */
+#if BR_LX106_MUL
+#define MUL19(x)       (((x) << 4) + ((x) << 1) + (x))
+#define MUL121665(x)   ((MUL15(x, 60832) << 1) + (x))
+#else
+#define MUL19(x)       MUL15(x, 19)
+#define MUL121665(x)   MUL15(x, 121665)
+#endif
+
 /* obsolete
 #include <stdio.h>
 #include <stdlib.h>
@@ -1085,7 +1097,7 @@ f255_mulgen(uint32_t *d, const uint32_t *a, const uint32_t *b, int square)
 	 * a factor of 19*2^5 = 608. The extra bits in word 19 are also
 	 * added that way.
 	 */
-	cc = MUL15(t[19] >> 8, 19);
+	cc = MUL19(t[19] >> 8);
 	t[19] &= 0xFF;
 
 #define MM1(x)   do { \
@@ -1117,7 +1129,7 @@ f255_mulgen(uint32_t *d, const uint32_t *a, const uint32_t *b, int square)
 
 #undef MM1
 
-	cc = MUL15(w >> 8, 19);
+	cc = MUL19(w >> 8);
 	t[19] &= 0xFF;
 
 #define MM2(x)   do { \
@@ -1178,7 +1190,7 @@ f255_add(uint32_t *d, const uint32_t *a, const uint32_t *b)
 		d[i] = w & 0x1FFF;
 		cc = w >> 13;
 	}
-	cc = MUL15(w >> 8, 19);
+	cc = MUL19(w >> 8);
 	d[19] &= 0xFF;
 	for (i = 0; i < 20; i ++) {
 		w = d[i] + cc;
@@ -1207,7 +1219,7 @@ f255_sub(uint32_t *d, const uint32_t *a, const uint32_t *b)
 		d[i] = w & 0x1FFF;
 		cc = ARSH(w, 13);
 	}
-	cc = MUL15((w + 0x200) >> 8, 19);
+	cc = MUL19((w + 0x200) >> 8);
 	d[19] &= 0xFF;
 	for (i = 0; i < 20; i ++) {
 		w = d[i] + cc;
@@ -1228,11 +1240,11 @@ f255_mul_a24(uint32_t *d, const uint32_t *a)
 
 	cc = 0;
 	for (i = 0; i < 20; i ++) {
-		w = MUL15(a[i], 121665) + cc;
+		w = MUL121665(a[i]) + cc;
 		d[i] = w & 0x1FFF;
 		cc = w >> 13;
 	}
-	cc = MUL15(w >> 8, 19);
+	cc = MUL19(w >> 8);
 	d[19] &= 0xFF;
 	for (i = 0; i < 20; i ++) {
 		w = d[i] + cc;
